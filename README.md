@@ -192,6 +192,35 @@ with Browser(cfg) as br:
 
 ---
 
+## 推送到 GitHub（可选）
+
+本仓库已在本地初始化并完成首次提交（分支 `main`），**尚未配置远程**。要发布出去，自己执行下面几步即可。
+
+**第 1 步：在 GitHub 网页建一个空仓库**
+
+打开 <https://github.com/new>，填仓库名（例如 `csu-daka`），**不要勾选** "Add a README file" / ".gitignore" / "license"——本地已经有内容，空仓库才不会冲突。创建后拿到形如 `https://github.com/<你的用户名>/csu-daka.git` 的地址。
+
+**第 2 步：关联远程并推送**
+
+```bash
+cd D:\code\python\csu-daka
+git remote add origin https://github.com/<你的用户名>/csu-daka.git
+git push -u origin main
+```
+
+推送时会弹窗要求登录。GitHub 自 2021 年起**不再接受账号密码**，密码框里要填 **Personal Access Token**（<https://github.com/settings/tokens> → Generate new token (classic) → 勾选 `repo` 权限）。Token 只显示一次，建议用完就在同一页面撤销。
+
+**第 3 步：推送前再确认一遍没有泄露**
+
+```bash
+git status --short                    # 应为空
+git ls-files | findstr /i ".env"      # 只应出现 .env.example，不应出现 .env
+```
+
+`.env`、`daka_state.json`、`logs/`、`__pycache__/` 都写在 `.gitignore` 里，正常情况下不会被提交。**如果你曾经手动 `git add -f` 过 `.env`，请先执行 `git rm --cached .env` 再提交**——一旦真实凭据进入 git 历史，仅靠后续删除文件是清不掉的，必须用 `git filter-repo` 重写历史，并且**立即去 QQ 邮箱重置 SMTP 授权码**。
+
+---
+
 ## 开机自启
 
 按 `Win + R` 输入 `shell:startup`，把 `run_daka.bat` 的快捷方式放进去。
