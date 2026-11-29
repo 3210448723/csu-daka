@@ -4,6 +4,9 @@
 import json
 import time
 
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from .crypto import des_encrypt
@@ -11,6 +14,22 @@ from .edge import cdp_port, ensure_edge
 from .errors import EXIT_CDP_FAILED, EXIT_NETWORK, EXIT_PAGE_CLOSED, DakaError
 from .jsscripts import JS_FETCH, UA_OVERRIDE_JS
 from .logger import LOG
+
+
+def _origin(url):
+    """以浏览器的 HTTP(S) origin 格式返回协议、主机和非默认端口。"""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return ""
+        hostname = parts.hostname
+        if ":" in hostname:
+            hostname = f"[{hostname}]"
+        default_port = 443 if parts.scheme == "https" else 80
+        port = f":{parts.port}" if parts.port not in (None, default_port) else ""
+        return f"{parts.scheme}://{hostname}{port}"
+    except ValueError:
+        return ""
 
 
 class Browser:
@@ -118,18 +137,61 @@ class Browser:
         if self.page is None or self.page.is_closed():
             raise DakaError(EXIT_PAGE_CLOSED, "工作标签页已被关闭")
 
-    def goto(self, url):
+    def goto(self, url, *, redirect_urls=()):
+        """打开页面，允许跳转到调用方指定的站点。"""
         self.ensure_alive()
-        try:
-            self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        except Exception as e:
-            raise DakaError(EXIT_NETWORK, "打开页面失败 %s：%s" % (url, e))
+        origins = {_origin(candidate) for candidate in (url, *redirect_urls)} - {""}
+        navigated = False
 
-    def eval_js(self, script, arg=None, default=None):
-        """在页面里执行一段 JS；页面正在跳转等瞬时错误返回 default 而不是抛异常。"""
-        self.ensure_alive()
+        def expected_navigation(frame):
+            return frame == self.page.main_frame and _origin(frame.url) in origins
+
+        def note_navigation(frame):
+            nonlocal navigated
+            if expected_navigation(frame):
+                navigated = True
+
+        self.page.on("framenavigated", note_navigation)
         try:
-            return self.page.evaluate(script, arg) if arg is not None else self.page.evaluate(script)
+            try:
+                self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            except PlaywrightError as exc:
+                if not any(marker in str(exc) for marker in (
+                    "interrupted by another navigation", "net::ERR_ABORTED",
+                )):
+                    raise
+                LOG.debug("导航中断，等待预期页面加载")
+                deadline = time.monotonic() + 15
+                # 旧页面可能已经触发 DOMContentLoaded，先确认本次主框架发生过跳转。
+                if not navigated or _origin(self.current_url()) not in origins:
+                    self.page.wait_for_event(
+                        "framenavigated", predicate=expected_navigation, timeout=15000,
+                    )
+                self.page.wait_for_load_state(
+                    "domcontentloaded", timeout=max(1, int((deadline - time.monotonic()) * 1000)),
+                )
+            if _origin(self.current_url()) not in origins:
+                raise DakaError(EXIT_NETWORK, "打开页面后未到达预期站点：%s" % url)
+        except PlaywrightError as exc:
+            self.ensure_alive()
+            raise DakaError(EXIT_NETWORK, "打开页面失败 %s：%s" % (url, exc)) from exc
+        finally:
+            self.page.remove_listener("framenavigated", note_navigation)
+
+    def on_origin(self, url):
+        """当前页面是否与目标 URL 同源。"""
+        expected = _origin(url)
+        return bool(expected) and _origin(self.current_url()) == expected
+
+    def eval_js(self, script, arg=None, default=None, *, origin_url=None):
+        """执行页面 JS。指定站点时，在脚本运行前核对当前文档的源。"""
+        self.ensure_alive()
+        if origin_url is not None:
+            script = f"({{origin, value}}) => window.origin === origin ? ({script})(value) : null"
+            arg = {"origin": _origin(origin_url), "value": arg}
+        try:
+            result = self.page.evaluate(script, arg) if arg is not None else self.page.evaluate(script)
+            return default if origin_url is not None and result is None else result
         except Exception as e:
             LOG.debug("执行页面脚本失败（页面可能正在跳转）：%s", e)
             return default
@@ -148,12 +210,13 @@ class Browser:
             if i:
                 time.sleep(0.5)
             try:
-                return self.page.evaluate(
-                    """() => ({
+                state = self.page.evaluate(
+                    """(origin) => window.origin === origin ? ({
                         token: localStorage.getItem('token') || '',
                         casual: localStorage.getItem('casual') || '',
                         authed: localStorage.getItem('H5_AUTHED') || ''
-                    })"""
+                    }) : null""",
+                    _origin(self.cfg["h5_base"]),
                 )
             except Exception as e:
                 last = e
@@ -167,6 +230,10 @@ class Browser:
                 if not transient:
                     break
                 self.ensure_alive()
+            else:
+                if state is None:
+                    raise DakaError(EXIT_NETWORK, "页面已离开 H5 站点，无法读取登录凭据")
+                return state
         raise DakaError(EXIT_PAGE_CLOSED, "读取 localStorage 失败：%s" % last)
 
     def post(self, url, payload, casual):
@@ -174,7 +241,9 @@ class Browser:
         self.ensure_alive()
         body = des_encrypt(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), casual)
         try:
-            res = self.page.evaluate(JS_FETCH, {"url": url, "body": body})
+            res = self.page.evaluate(JS_FETCH, {
+                "url": url, "body": body, "origin": _origin(self.cfg["h5_base"]),
+            })
         except Exception as e:
             raise DakaError(EXIT_NETWORK, "请求 %s 失败：%s" % (url, e))
         status = res.get("status")

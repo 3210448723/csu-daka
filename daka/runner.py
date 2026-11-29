@@ -16,10 +16,11 @@
 """
 
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .api import check_range, do_punch, fetch_dkbc
-from .auth import ensure_login, login_is_valid
+from .auth import ensure_login
 from .browser import Browser
 from .config import load_config
 from .errors import (EXIT_CDP_FAILED, EXIT_LOGIN_TIMEOUT, EXIT_NETWORK,
@@ -40,12 +41,7 @@ def _probe_login(cfg):
     """
     try:
         with Browser(cfg) as br:
-            if login_is_valid(br):
-                return True
-            if not cfg.get("keepalive_probe_enabled", True):
-                return False
-            LOG.warning("保活探测发现登录态失效，尝试重新登录")
-            ensure_login(br, interactive=True)
+            ensure_login(br, interactive=cfg.get("keepalive_probe_enabled", True))
             return True
     except DakaError as e:
         LOG.warning("保活探测失败：%s", e.message)
@@ -54,11 +50,45 @@ def _probe_login(cfg):
     return False
 
 
-def sleep_with_keepalive(cfg, seconds, reason=""):
-    """纯休眠 ``seconds`` 秒，期间按 ``keepalive_interval_seconds`` 分片保活。
+@dataclass
+class _KeepaliveStatus:
+    failures: int = 0
+    mail_attempts: int = 0
+    mail_sent: bool = False
 
-    等待期间不持有任何标签页；只在每个分片边界开一个短会话探活。
-    """
+    def recovered(self):
+        if self.failures:
+            LOG.info("登录校验已恢复（此前连续 %d 次保活失败）", self.failures)
+            self.failures = 0
+            self.mail_attempts = 0
+            self.mail_sent = False
+
+    def record_failure(self, cfg, interval):
+        self.failures += 1
+        LOG.warning("保活探测失败（连续 %d 次）", self.failures)
+        max_mail_attempts = 3
+        if (self.failures < 2 or self.mail_sent or self.mail_attempts >= max_mail_attempts
+                or not cfg.get("mail_enabled")):
+            return
+
+        now = datetime.now()
+        self.mail_attempts += 1
+        self.mail_sent = send_mail(
+            cfg,
+            "【登录异常】中南大学学工系统 %s" % now.strftime("%Y-%m-%d"),
+            "截至 %s，登录态保活已连续失败 %d 次。\n"
+            "脚本仍会按 %d 秒间隔探测，但可能错过打卡窗口。\n\n"
+            "请检查 Edge 调试实例（%s），并在 %s 确认能否登录。\n"
+            % (now.strftime("%H:%M"), self.failures, interval, cfg.get("cdp_url"), cfg["h5_base"]),
+        )
+        if not self.mail_sent and self.mail_attempts == max_mail_attempts:
+            LOG.warning("本次保活故障的邮件已尝试发送 %d 次，均失败", max_mail_attempts)
+
+
+def sleep_with_keepalive(cfg, seconds, reason="", *, keepalive=None):
+    """分片休眠，只在等待期间打开短会话探测登录态。"""
+    if keepalive is None:
+        keepalive = _KeepaliveStatus()
     target = datetime.now() + timedelta(seconds=max(0.0, seconds))
     interval = max(60, int(cfg.get("keepalive_interval_seconds") or 900))
     if reason:
@@ -68,12 +98,13 @@ def sleep_with_keepalive(cfg, seconds, reason=""):
         remaining = seconds_until(target)
         if remaining <= 0:
             return
-        chunk = min(remaining, interval)
-        sleep_until(datetime.now() + timedelta(seconds=chunk))
-        if seconds_until(target) <= 0:
-            return
-        if remaining - chunk > 30:       # 只有还要继续等时才探活，收尾那一下省掉
-            _probe_login(cfg)
+        sleep_until(datetime.now() + timedelta(seconds=min(remaining, interval)))
+        if seconds_until(target) <= 30:
+            continue  # 收尾阶段留给下一次计划或执行。
+        if _probe_login(cfg):
+            keepalive.recovered()
+        else:
+            keepalive.record_failure(cfg, interval)
 
 
 # ---- 单次打卡 -------------------------------------------------------------------
@@ -144,7 +175,7 @@ def punch_now(br, cfg, args, item):
 
 # ---- 规划（短会话，立即关页）------------------------------------------------------
 
-def plan(cfg, args):
+def plan(cfg, args, *, keepalive=None):
     """开短会话看一眼状态并决定下一步。返回 dict(action=done|punch|dry_run, target, window)。
 
     * ``done``：今天已打卡/免打卡/不可打卡，等下一个窗口；
@@ -153,6 +184,8 @@ def plan(cfg, args):
     """
     with Browser(cfg) as br:
         ensure_login(br, interactive=not args.check)
+        if keepalive is not None:
+            keepalive.recovered()
         if args.check:
             LOG.info("--check：登录态校验通过，退出")
             return {"action": "check"}
@@ -201,10 +234,12 @@ def plan(cfg, args):
 
 # ---- 执行（新会话）--------------------------------------------------------------
 
-def act(cfg, args):
+def act(cfg, args, *, keepalive=None):
     """开新会话完成一次打卡（重新确认状态，避免基于过期信息提交）。"""
     with Browser(cfg) as br:
         ensure_login(br, interactive=True)
+        if keepalive is not None:
+            keepalive.recovered()
         item = fetch_dkbc(br)
         if str(item.get("sfydk")) == "1":
             LOG.info("执行前复核：服务端已标记打卡（sfydk=1），跳过")
@@ -267,10 +302,11 @@ def run_loop(args, cfg=None):
     reserve = int(cfg["reserve_minutes"])
 
     failures = 0
+    keepalive = _KeepaliveStatus()
     while True:
         code = None
         try:
-            p = plan(cfg, args)
+            p = plan(cfg, args, keepalive=keepalive)
             action = p["action"]
 
             if action in ("check", "login", "dry_run"):
@@ -279,7 +315,7 @@ def run_loop(args, cfg=None):
             if action == "done":
                 # 今天不用打了：睡到下一个窗口起点，期间分片保活
                 wait_secs = seconds_until_next_window(p["window"], reserve) or 3600.0
-                sleep_with_keepalive(cfg, wait_secs, "今日无需打卡")
+                sleep_with_keepalive(cfg, wait_secs, "今日无需打卡", keepalive=keepalive)
                 failures = 0
                 continue
 
@@ -287,9 +323,9 @@ def run_loop(args, cfg=None):
             if p["target"] is not None:
                 wait_secs = seconds_until(p["target"])
                 if wait_secs > 30:
-                    sleep_with_keepalive(cfg, wait_secs, "等待打卡时刻")
+                    sleep_with_keepalive(cfg, wait_secs, "等待打卡时刻", keepalive=keepalive)
 
-            code, round_window = act(cfg, args)
+            code, round_window = act(cfg, args, keepalive=keepalive)
             LOG.info("本轮结束，code=%s", code)
 
             if code == EXIT_OK:
@@ -298,14 +334,16 @@ def run_loop(args, cfg=None):
                 wait_secs = seconds_until_next_window(round_window, reserve)
                 if not wait_secs or wait_secs < 600:
                     wait_secs = 3600.0
-                sleep_with_keepalive(cfg, wait_secs, "本轮成功")
+                sleep_with_keepalive(cfg, wait_secs, "本轮成功", keepalive=keepalive)
             else:
                 failures += 1
                 LOG.warning("本轮失败，已连续失败 %d/%d 轮", failures, max_failures)
                 if failures >= max_failures:
                     _circuit_break(cfg, failures, "连续 %d 轮打卡流程失败，最后退出码：%s" % (failures, code))
                     return EXIT_PUNCH_FAILED
-                sleep_with_keepalive(cfg, _backoff_seconds(failures, cfg), "本轮未成功，按退避重试")
+                sleep_with_keepalive(
+                    cfg, _backoff_seconds(failures, cfg), "本轮未成功，按退避重试", keepalive=keepalive,
+                )
 
         except DakaError as e:
             failures += 1
@@ -321,7 +359,7 @@ def run_loop(args, cfg=None):
                 reason = "工作标签页被关闭"
             else:
                 reason = e.message
-            sleep_with_keepalive(cfg, _backoff_seconds(failures, cfg), reason)
+            sleep_with_keepalive(cfg, _backoff_seconds(failures, cfg), reason, keepalive=keepalive)
         except KeyboardInterrupt:
             LOG.info("收到中断信号，退出常驻模式")
             raise
@@ -331,7 +369,7 @@ def run_loop(args, cfg=None):
             if failures >= max_failures:
                 _circuit_break(cfg, failures, "连续 %d 轮未预期异常，最后错误：%r" % (failures, e))
                 return EXIT_PUNCH_FAILED
-            sleep_with_keepalive(cfg, _backoff_seconds(failures, cfg), "未预期异常")
+            sleep_with_keepalive(cfg, _backoff_seconds(failures, cfg), "未预期异常", keepalive=keepalive)
 
 
 def _circuit_break(cfg, failures, detail):

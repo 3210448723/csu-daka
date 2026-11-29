@@ -16,7 +16,8 @@ UA_OVERRIDE_JS = """
 
 JS_FETCH = """
 async (args) => {
-  const { url, body } = args;
+  const { url, body, origin } = args;
+  if (window.origin !== origin) throw new Error('工作页面已离开 H5 站点');
   const ls = window.localStorage, ss = window.sessionStorage;
   const token = ls.getItem('token') || '';
   const headers = {
