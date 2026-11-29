@@ -183,11 +183,13 @@ csu-daka/
 **Q：`--check` 报登录态无效？**
 运行 `python csu_daka.py --login`，在打开的页面里手工登录一次。登录态会保存在 Edge 用户目录，之后自动复用。
 
-**Q：提示「Edge 正在运行并占着用户目录，但没有带 --remote-debugging-port」？**
-这是最典型的撞锁场景：你平时双击快捷方式打开的 Edge 用的是 `CSU_EDGE_USER_DATA` 同一个目录，但没带调试端口。Chromium 不允许两个实例共用一个 profile，脚本再启动一个 Edge 只会把参数转交给那个已有实例然后自己退出，调试端口永远不会出现。脚本识别到这种情况会**直接报错**（而不是每轮再拉一个进程）。两种解法任选：① 彻底退出所有 Edge（任务管理器确认没有 `msedge.exe`），让脚本自己带调试端口拉起；② 在 `.env` 里把 `CSU_EDGE_USER_DATA` 改成一个**专用目录**（推荐，这样脚本的 Edge 和你日常的 Edge 互不干扰）。
+**Q：Edge 开着，脚本却说「没带 --remote-debugging-port」？**
+Chromium 不允许两个实例共用一个用户目录。你平时双击图标打开的 Edge 没带调试端口，脚本再启动一个带端口的 Edge 只会把参数转交给那个已有实例然后自己退出，调试端口永远不会出现。脚本识别到这种情况会**直接报错**（而不是每轮再拉一个进程）。这种情况对安装版和便携版一视同仁：安装版 Edge 不写 `--user-data-dir`、用的是默认目录，脚本没配 `CSU_EDGE_USER_DATA` 时会落到同一个默认目录，同样撞锁。两种解法任选：
+- **推荐**：在 `.env` 里设一个脚本**专用**的 `CSU_EDGE_USER_DATA` 目录，这样脚本的 Edge 和你日常的 Edge 互不干扰，各自都能开；
+- 或者：彻底退出所有 Edge（任务管理器确认没有 `msedge.exe`），让脚本自己带调试端口拉起。
 
 **Q：想直接复用我现在开着的 Edge？**
-可以。只要它启动时带了 `--remote-debugging-port=9222`，脚本就直接附着、不另起进程——登录态、Cookie、扩展都沿用你现有的 profile。确认方法：任务管理器 → 详细信息 → 右键 `msedge.exe` → 命令行，看有没有这个参数；或者访问 `http://127.0.0.1:9222/json/version` 能打开就行。
+可以，而且这是最省资源的用法。只要它启动时带了 `--remote-debugging-port=9222`，脚本就直接附着、不另起进程——登录态、Cookie、扩展都沿用你现有的 profile。给快捷方式加参数即可：右键快捷方式 → 属性 → 「目标」末尾加上 ` --remote-debugging-port=9222`（与前面用一个空格隔开）。确认办法：浏览器打开 `http://127.0.0.1:9222/json/version` 能看到 JSON，或者 `python csu_daka.py --check` 直接通过。
 
 **Q：Edge 装在非标准位置，脚本说找不到？**
 在 `.env` 里填 `CSU_EDGE_PATH=<msedge.exe 完整路径>`。
