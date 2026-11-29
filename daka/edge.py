@@ -7,12 +7,16 @@
   （来自 .env 的 ``CSU_EDGE_PATH`` / ``CSU_EDGE_USER_DATA``），留空时再按
   注册表 → 常见安装目录 → PATH 的顺序自动探测；
 * **只拉起、不杀进程**：本模块永远不会结束任何已存在的 msedge.exe；
-* **不堆进程**：如果用户目录里已有 ``DevToolsActivePort`` 但记录的端口与配置
-  端口不一致，说明这个 profile 正被另一个（没开调试端口的）Edge 占着。此时
-  直接抛出可操作的错误，而不是再拉起一个必然抢不到 profile 的 Edge。
+* **不堆进程**：如果配置的用户目录正被一个**没开调试端口**的 Edge 占着
+  （典型场景：平时双击快捷方式打开的 Edge，用的是同一个 profile），再拉起一个
+  带调试端口的 Edge 也没用——Chromium 只会把命令行转交给已有实例然后自己退出，
+  端口永远不会出现。此时直接抛出可操作的错误，而不是每轮堆一个进程。
+  判据按可靠性依次为：``DevToolsActivePort`` 端口不一致 → 目录里有 ``lockfile``
+  且存在带该 ``--user-data-dir`` 的 msedge.exe 主进程。
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +66,8 @@ def read_active_port(user_data_dir):
     """读取 Edge/Chromium 写在用户目录里的 DevToolsActivePort（首行是端口号）。
 
     文件不存在或读不出来返回 None。浏览器崩溃后文件可能残留，调用方需自行校验端口。
+    注意：便携版（``--portable``）不写这个文件，所以它只能作为「有则更准」的判据，
+    不能作为唯一依据。
     """
     if not user_data_dir:
         return None
@@ -72,6 +78,46 @@ def read_active_port(user_data_dir):
         return int(first) if first.isdigit() else None
     except (OSError, ValueError):
         return None
+
+
+def _edge_mains_for_profile(user_data_dir):
+    """列出正在运行、且使用 ``user_data_dir`` 的 msedge.exe **主进程**（无 --type=）。
+
+    返回 [(pid, 命令行)]；非 Windows 或查询失败时返回空列表（表示「不知道」，
+    调用方据此跳过基于进程的判据，不误报）。
+    """
+    if not _is_windows() or not user_data_dir:
+        return []
+    target = os.path.normcase(os.path.abspath(user_data_dir))
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" |"
+        " Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |"
+        " ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    result = []
+    for line in (out.stdout or "").splitlines():
+        line = line.strip()
+        if not line or "\t" not in line:
+            continue
+        pid_s, cmdline = line.split("\t", 1)
+        m = re.search(r"--user-data-dir=(?:\"([^\"]+)\"|(\S+))", cmdline)
+        if not m:
+            continue
+        used = m.group(1) or m.group(2)
+        try:
+            if os.path.normcase(os.path.abspath(used)) == target:
+                result.append((int(pid_s), cmdline))
+        except (OSError, ValueError):
+            continue
+    return result
 
 
 def _registry_edge_paths():
@@ -143,6 +189,47 @@ def find_edge(cfg):
     return ""
 
 
+def _profile_blockers(user_data, port):
+    """判断配置的用户目录是否正被「一个没开调试端口的 Edge」占着。
+
+    返回 None 表示没发现问题（可以尝试拉起）；否则返回给用户看的错误说明。
+    CDP 已经活着的情况不会走到这里——调用方保证先检查过 cdp_alive。
+    """
+    if not user_data or not os.path.isdir(user_data):
+        return None
+
+    # 1) DevToolsActivePort 端口不一致
+    active = read_active_port(user_data)
+    if active is not None and port and active != port:
+        return (
+            "Edge 用户目录 %s 正被另一个 Edge 实例占用（它开的调试端口是 %s，"
+            "而配置的是 %s）。请彻底退出所有 Edge 后重试，或换一个 CSU_EDGE_USER_DATA 目录。"
+            % (user_data, active, port)
+        )
+
+    # 2) 看进程：有主进程在用这个目录，却没带 --remote-debugging-port
+    mains = _edge_mains_for_profile(user_data)
+    for _pid, cmdline in mains:
+        if "--remote-debugging-port" not in cmdline:
+            return (
+                "Edge 正在运行并占着用户目录 %s，但它启动时没有带 "
+                "--remote-debugging-port=%s（可能是平时双击快捷方式打开的那个）。"
+                "这种情况下再启动一个 Edge 也拿不到调试端口。请彻底退出所有 Edge 后重试，"
+                "或在 .env 里给 CSU_EDGE_USER_DATA 换一个脚本专用的目录。"
+                % (user_data, port or 9222)
+            )
+
+    # 3) lockfile：Edge 正常退出会删除它，残留说明目录仍被占用（或上次崩溃）
+    if not mains and os.path.exists(os.path.join(user_data, "lockfile")):
+        return (
+            "Edge 用户目录 %s 里有 lockfile，说明它正被一个 Edge 实例占用（且该实例没开调试端口）。"
+            "请在任务管理器里结束所有 msedge.exe 后重试，或换一个 CSU_EDGE_USER_DATA 目录。"
+            % user_data
+        )
+
+    return None
+
+
 def ensure_edge(cfg):
     """确保有一个开着远程调试端口的 Edge 可供附着；失败抛 DakaError(EXIT_CDP_FAILED)。
 
@@ -156,16 +243,16 @@ def ensure_edge(cfg):
     user_data = (cfg.get("edge_user_data") or "").strip()
     exe = find_edge(cfg)
 
-    # 用户目录被另一个 Edge 进程占着（且它没开调试端口）：再拉起一个也没用，
+    # 用户目录被另一个**没开调试端口**的 Edge 占着：再拉起一个也没用，
     # 那个新进程只会把参数转交给已有实例然后退出。直接报错，避免每轮都堆一个进程。
-    active = read_active_port(user_data) if user_data else None
-    if user_data and os.path.isdir(user_data) and active is not None and port and active != port:
-        raise DakaError(
-            EXIT_CDP_FAILED,
-            "Edge 用户目录 %s 正被另一个 Edge 实例占用（调试端口 %s ≠ 配置的 %s）。"
-            "请彻底退出所有 Edge 后重试，或换一个 CSU_EDGE_USER_DATA 目录。"
-            % (user_data, active, port),
-        )
+    # 判据按可靠性依次为：
+    #   1) DevToolsActivePort 记录的端口 ≠ 配置端口（最准，但便携版不写此文件）；
+    #   2) 存在使用该目录的 msedge.exe 主进程，且它命令行里没有 --remote-debugging-port；
+    #   3) 目录里有 lockfile（Edge 正常退出会删掉它；残留说明目录被占）。
+    # 命中任一条就报错；进程查询不可用时只靠 1) 和 3)。
+    blockers = _profile_blockers(user_data, port)
+    if blockers:
+        raise DakaError(EXIT_CDP_FAILED, blockers)
 
     if not exe:
         raise DakaError(
