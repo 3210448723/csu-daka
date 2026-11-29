@@ -31,9 +31,10 @@ DEFAULT_CONFIG = {
     # ---- 浏览器 / CDP ----
     "cdp_url": "http://127.0.0.1:9222",
     "edge_path": "",                 # msedge.exe 完整路径；留空则自动探测
-    "edge_user_data": os.path.join(
-        os.environ.get("LOCALAPPDATA") or BASE_DIR, "csu-daka-edge"
-    ),
+    # 优先尝试附着的用户目录：若该目录正被一个没开调试端口的 Edge 占着，
+    # 会自动改用 edge_dedicated_user_data 拉起专用实例，不与日常 Edge 抢 profile
+    "edge_user_data": "",
+    "edge_dedicated_user_data": "",   # 脚本专用目录；留空 = %LOCALAPPDATA%\csu-daka-edge
     "edge_autostart": True,          # CDP 不可用时自动拉起 Edge
     "edge_start_timeout_seconds": 30, # 拉起后等 CDP 就绪的上限
     # ---- 站点 ----
@@ -93,6 +94,7 @@ ENV_MAP = {
     "CSU_CDP_URL": ("cdp_url", "str"),
     "CSU_EDGE_PATH": ("edge_path", "str"),
     "CSU_EDGE_USER_DATA": ("edge_user_data", "str"),
+    "CSU_EDGE_DEDICATED_USER_DATA": ("edge_dedicated_user_data", "str"),
     "CSU_EDGE_AUTOSTART": ("edge_autostart", "bool"),
     "CSU_EDGE_START_TIMEOUT": ("edge_start_timeout_seconds", "int"),
     "CSU_H5_BASE": ("h5_base", "str"),

@@ -14,7 +14,7 @@
 - **复用真实浏览器**：通过 CDP 连接 Edge，登录态由浏览器自己维护，打卡请求由页面自身 JS 发出。
 - **自动登录**：配置了学号密码后，登录态失效时会自动填充 CAS 登录页并提交。已实测：填表 → 提交 → 约 2 秒跳回首页并拿到 `token`，全程无需人工干预（该账号当前不要求图形验证码）。若页面要求验证码，脚本会等你手工填完再自动提交；没配凭据或自动登录失败则回落到手工登录。
 - **窗口内随机**：在接口返回的打卡时间窗两端各预留 N 分钟（默认 10 分钟），中间随机取时刻，避免每天固定时间点。
-- **Edge 自动拉起**：CDP 端口不可用时按 `.env` 里的 `CSU_EDGE_PATH` / `CSU_EDGE_USER_DATA` 自动启动 Edge；若用户目录正被另一个 Edge 占着，直接报错并给出处理建议，**不会**反复拉起进程堆积。
+- **Edge 自动拉起，不用配启动参数**：连不上调试端口时自动启动一个带端口的 Edge 实例，用独立的用户目录，和你平时开着的 Edge 互不干扰；便携版需要的 `--portable` 会自动识别。
 - **页面用完即关，不常驻**：只在查状态、打卡、探活这几秒钟里开一个标签页，用完立即关掉；长等待期间纯休眠，不占内存。
 - **不会重复打卡**：服务端 `sfydk=1` 直接跳过；接口异常时用本地 `daka_state.json` 兜底。
 - **禁止无限重试**：单次打卡最多 `1 + max_retry` 次；常驻模式连续失败 `max_consecutive_failures` 轮即发邮件并熔断退出。
@@ -45,11 +45,10 @@ CSU_USERNAME=你的学号
 CSU_PASSWORD=你的密码
 ```
 
-Edge 路径一般不用填——留空会按 注册表 → 常见安装目录 → PATH 自动查找。只有当 Edge 装在非标准位置（如便携版）时才需要指定：
+Edge 路径一般不用填——留空会按 注册表 → 常见安装目录 → PATH 自动查找。**你也不需要给 Edge 加任何启动参数**：脚本连不上调试端口时会自己拉起一个带端口的 Edge 实例（用独立用户目录，和你平时开的 Edge 互不干扰）。只有 Edge 装在非标准位置（如便携版）导致自动找不到时，才需要指定：
 
 ```ini
 CSU_EDGE_PATH=D:\software\edge\Edge\APP\msedge.exe
-CSU_EDGE_USER_DATA=D:\software\edge\Edge\Data
 ```
 
 ### 3. 启动
@@ -57,7 +56,7 @@ CSU_EDGE_USER_DATA=D:\software\edge\Edge\Data
 双击 `run_daka.bat`，或命令行运行 `python csu_daka.py --loop`。
 
 首次运行会：
-1. 检查 Edge 是否以调试端口运行，没有就按配置自动拉起；
+1. 检查 Edge 是否以调试端口运行；没有就自动拉起一个带端口的实例（你平时开着的 Edge 不用关）；
 2. 打开一个短命标签页访问学工系统；
 3. 若登录态无效，自动填充账号密码登录；失败则暂停等你手工登录（最多 600 秒）；
 4. 算出今天窗口内的随机打卡时刻，**关掉标签页**纯休眠；到点再开新页面打卡，打完即关。
@@ -142,7 +141,8 @@ csu-daka/
 | --- | --- | --- |
 | `CSU_CDP_URL` | `http://127.0.0.1:9222` | Edge 远程调试地址 |
 | `CSU_EDGE_PATH` | 空 | `msedge.exe` 完整路径；留空按 注册表 → 常见目录 → PATH 自动探测 |
-| `CSU_EDGE_USER_DATA` | `%LOCALAPPDATA%\csu-daka-edge` | 调试实例的用户目录；同一目录同一时间只能被一个 Edge 实例占用 |
+| `CSU_EDGE_USER_DATA` | 空 | 优先尝试复用的用户目录（想沿用日常 Edge 的登录态时填它）。若它正被一个没开调试端口的 Edge 占着，脚本会自动改用下面的专用目录，不会报错 |
+| `CSU_EDGE_DEDICATED_USER_DATA` | `%LOCALAPPDATA%\csu-daka-edge` | 脚本自己拉起 Edge 时用的专用目录，与日常 Edge 隔离 |
 | `CSU_EDGE_AUTOSTART` | `true` | CDP 不可用时是否自动拉起 Edge |
 | `CSU_EDGE_START_TIMEOUT` | `30` | 拉起后等 CDP 就绪的上限（秒） |
 | `CSU_PYTHON` | 空 | 仅供 `run_daka.bat` 使用的解释器路径；留空则用 `.venv` 或 PATH 里的 `python` |
@@ -183,13 +183,12 @@ csu-daka/
 **Q：`--check` 报登录态无效？**
 运行 `python csu_daka.py --login`，在打开的页面里手工登录一次。登录态会保存在 Edge 用户目录，之后自动复用。
 
-**Q：Edge 开着，脚本却说「没带 --remote-debugging-port」？**
-Chromium 不允许两个实例共用一个用户目录。你平时双击图标打开的 Edge 没带调试端口，脚本再启动一个带端口的 Edge 只会把参数转交给那个已有实例然后自己退出，调试端口永远不会出现。脚本识别到这种情况会**直接报错**（而不是每轮再拉一个进程）。这种情况对安装版和便携版一视同仁：安装版 Edge 不写 `--user-data-dir`、用的是默认目录，脚本没配 `CSU_EDGE_USER_DATA` 时会落到同一个默认目录，同样撞锁。两种解法任选：
-- **推荐**：在 `.env` 里设一个脚本**专用**的 `CSU_EDGE_USER_DATA` 目录，这样脚本的 Edge 和你日常的 Edge 互不干扰，各自都能开；
-- 或者：彻底退出所有 Edge（任务管理器确认没有 `msedge.exe`），让脚本自己带调试端口拉起。
+**Q：我平时开着的 Edge 用的是默认配置，脚本要我先退掉它、或者给快捷方式加参数吗？**
+都不需要。Chromium 不允许两个实例共用一个用户目录，所以脚本**不会**去抢你正在用的那个目录：连不上调试端口时，它会用一个独立的专用目录（`CSU_EDGE_DEDICATED_USER_DATA`，默认 `%LOCALAPPDATA%\csu-daka-edge`）另起一个带端口的 Edge 实例，你日常的 Edge 照常用。安装版、便携版一视同仁，便携版需要的 `--portable` 会从正在运行的实例或启动器自动识别。
+代价是：那个专用实例是全新的 profile，第一次要在弹出的页面里登录一次（配了 `CSU_USERNAME`/`CSU_PASSWORD` 会自动填）。
 
-**Q：想直接复用我现在开着的 Edge？**
-可以，而且这是最省资源的用法。只要它启动时带了 `--remote-debugging-port=9222`，脚本就直接附着、不另起进程——登录态、Cookie、扩展都沿用你现有的 profile。给快捷方式加参数即可：右键快捷方式 → 属性 → 「目标」末尾加上 ` --remote-debugging-port=9222`（与前面用一个空格隔开）。确认办法：浏览器打开 `http://127.0.0.1:9222/json/version` 能看到 JSON，或者 `python csu_daka.py --check` 直接通过。
+**Q：想直接复用我现在开着的 Edge（沿用它的登录态、Cookie、扩展）？**
+可以，这是最省资源的用法。只要它启动时带了 `--remote-debugging-port=9222`，脚本就直接附着、不另起进程。给快捷方式加参数即可：右键快捷方式 → 属性 → 「目标」末尾加上 ` --remote-debugging-port=9222`（与前面用一个空格隔开）。这是**可选**的优化，不是前提——不加参数脚本也能跑，只是会另起一个专用实例。确认办法：浏览器打开 `http://127.0.0.1:9222/json/version` 能看到 JSON，或者 `python csu_daka.py --check` 直接通过。
 
 **Q：Edge 装在非标准位置，脚本说找不到？**
 在 `.env` 里填 `CSU_EDGE_PATH=<msedge.exe 完整路径>`。

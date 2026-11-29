@@ -3,25 +3,35 @@
 
 设计原则：
 
+* **用户不需要手工配置 ``--remote-debugging-port``**：只要 Edge 装在机器上，
+  本模块就能得到一个可附着的调试实例；
 * **不硬编码任何本机路径**：优先用配置里的 ``edge_path`` / ``edge_user_data``
   （来自 .env 的 ``CSU_EDGE_PATH`` / ``CSU_EDGE_USER_DATA``），留空时再按
   注册表 → 常见安装目录 → PATH 的顺序自动探测；
 * **只拉起、不杀进程**：本模块永远不会结束任何已存在的 msedge.exe；
-* **不堆进程**：Chromium 不允许两个实例共用一个用户目录。如果配置的目录正被
-  一个**没开调试端口**的 Edge 占着（典型场景：平时双击快捷方式打开的 Edge，
-  与脚本共用同一个 profile），再启动一个带调试端口的 Edge 只会把命令行转交给
-  已有实例然后自己退出，端口永远不会出现。此时直接抛出可操作的错误，而不是
-  每轮堆一个进程。
+* **不和用户日常的 Edge 抢 profile**：Chromium 不允许两个实例共用一个用户目录，
+  再启动一个带调试端口的 Edge 只会把命令行转交给已有实例然后自己退出，端口永远不会
+  出现。所以策略是**分而治之**：
+
+  1. CDP 已经活着 → 直接附着（用户自己带了调试端口启动，这是最省资源的用法）；
+  2. 配置了专用用户目录且没被占 → 用它拉起一个带调试端口的实例；
+  3. 配置的目录正被一个**没开调试端口**的 Edge 占着（或没配目录、而日常 Edge 正在
+     跑着）→ **换一个专用目录**（``CSU_EDGE_DEDICATED_USER_DATA`` 未配置时自动落到
+     ``%LOCALAPPDATA%\\csu-daka-edge``）拉起，而不是报错让用户去退出 Edge。
+     只有「连专用目录也被占」这种自相矛盾的情况才报错。
 
 「目录被谁占着」的判据不依赖任何特定发行版（安装版 / 便携版 / Beta / Canary
 都一样），按可靠性依次为：
 
-1. **问浏览器**：目录里的 ``DevToolsActivePort`` 文件（任何 Chromium 都会在开启
-   调试端口时写）记录着实际端口，与配置不一致 ⇒ 就是它；
+1. **问浏览器**：目录里的 ``DevToolsActivePort`` 文件记录着实际端口，与配置不一致 ⇒ 是它；
 2. **问系统**：存在使用该目录的 ``msedge.exe`` 主进程，但命令行里没有
    ``--remote-debugging-port`` ⇒ 是它，且它没开端口；
-3. **问目录**：没有这样的主进程，目录里却残留 ``lockfile``（Edge 正常退出会删掉
-   它）⇒ 上次崩溃或仍被占用，不允许盲拉。
+3. **问目录**：没有这样的主进程，目录里却残留 ``lockfile``（Edge 正常退出会删掉它）
+   ⇒ 上次崩溃或仍被占用。
+
+便携版注意事项：某些便携版二进制**不带 ``--portable`` 就会静默退出（exit 0）**。
+本模块会从「正在运行的实例」或「同一目录下的启动器」推断出需要 ``--portable``，
+不把它写死。
 """
 
 import os
@@ -42,6 +52,9 @@ APP_PATHS_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe
 
 # 拉起 Edge 后等 CDP 就绪的轮询间隔（秒）
 _POLL_INTERVAL = 1.0
+
+# 启动器进程退出后，再给 CDP 多少秒出现（启动器可能正常地派生真实进程后自己退出）
+_LAUNCHER_EXIT_GRACE = 8.0
 
 # Chromium 在用户目录根写的「我被占用」标记文件（不同发行版名字不同，都认）
 _LOCKFILE_NAMES = ("lockfile", "lockfile.tmp", "SingletonLock", "SingletonCookie", "SingletonSocket")
@@ -153,7 +166,7 @@ def _edge_mains_for_profile(user_data_dir, mains=None):
 
 
 def _default_profile_dir():
-    """安装版 Edge 不带 --user-data-dir 时使用的默认用户目录（用于「未配置」时的推断）。"""
+    """安装版 Edge 不带 --user-data-dir 时使用的默认用户目录。"""
     base = os.environ.get("LOCALAPPDATA")
     if base:
         return os.path.join(base, "Microsoft", "Edge", "User Data")
@@ -229,11 +242,69 @@ def find_edge(cfg):
     return ""
 
 
-def profile_blockers(user_data, port, mains=None):
-    """判断配置的用户目录是否正被「一个没开调试端口的 Edge」占着。
+# ---------------------------------------------------------------------------
+# 便携版识别：某些便携版二进制不带 --portable 就会静默退出（exit 0），必须带上。
+# 不写死任何路径，从「正在跑的实例」和「二进制旁边的启动器」两处推断。
+# ---------------------------------------------------------------------------
 
-    返回 None 表示没发现问题（可以尝试拉起）；否则返回给用户看的错误说明。
-    CDP 已经活着的情况不会走到这里——调用方保证先检查过 cdp_alive。
+def _portable_from_running(mains):
+    """有正在运行的实例带了 --portable ⇒ 这个二进制就是便携版。"""
+    for _pid, cl in mains or []:
+        if re.search(r"(^|\s)--portable(\s|$)", cl):
+            return True
+    return False
+
+
+def _portable_from_neighbours(exe):
+    """二进制旁边若有便携启动器（.lnk/.bat/.cmd）且带 --portable ⇒ 便携版。"""
+    folder = os.path.dirname(exe)
+    for parent in (folder, os.path.dirname(folder)):
+        try:
+            names = os.listdir(parent)
+        except OSError:
+            continue
+        for name in names:
+            low = name.lower()
+            if not low.endswith((".bat", ".cmd", ".lnk")):
+                continue
+            path = os.path.join(parent, name)
+            if _launcher_has_portable(path):
+                return True
+    return False
+
+
+def _launcher_has_portable(path):
+    low = path.lower()
+    try:
+        if low.endswith((".bat", ".cmd")):
+            with open(path, "rb") as f:
+                return b"--portable" in f.read()
+        if low.endswith(".lnk"):
+            # .lnk 是二进制，参数以 UTF-16 或 ASCII 出现，两种都查
+            with open(path, "rb") as f:
+                data = f.read()
+            return b"--portable" in data or "--portable".encode("utf-16-le") in data
+    except OSError:
+        return False
+    return False
+
+
+def needs_portable_flag(exe, mains=None):
+    """判断该 msedge.exe 是否需要 ``--portable`` 才能正常启动。"""
+    mains = edge_mains() if mains is None else mains
+    exe_key = os.path.normcase(os.path.abspath(exe)) if exe else None
+    for _pid, cl in mains:
+        if exe_key and exe_key not in os.path.normcase(cl):
+            continue
+        if re.search(r"(^|\s)--portable(\s|$)", cl):
+            return True
+    return _portable_from_neighbours(exe) if exe else False
+
+
+def profile_blockers(user_data, port, mains=None):
+    """判断用户目录是否正被「一个没开调试端口的 Edge」占着。
+
+    返回 None 表示没发现问题；否则返回给用户看的错误说明。
     """
     if not user_data or not os.path.isdir(user_data):
         return None
@@ -254,12 +325,11 @@ def profile_blockers(user_data, port, mains=None):
             return (
                 "Edge 正在运行并占着用户目录 %s，但它启动时没有带 "
                 "--remote-debugging-port=%s（可能是平时双击快捷方式打开的那个）。"
-                "这种情况下再启动一个 Edge 也拿不到调试端口。请彻底退出所有 Edge 后重试，"
-                "或在 .env 里给 CSU_EDGE_USER_DATA 换一个脚本专用的目录。"
+                "这种情况下再启动一个 Edge 也拿不到调试端口。"
                 % (user_data, port or 9222)
             )
 
-    # 3) 问目录：没有主进程却残留 lockfile（Edge 正常退出会删掉它；残留说明被占或上次崩溃）
+    # 3) 问目录：没有主进程却残留 lockfile
     if not mains_here and _has_lockfile(user_data):
         return (
             "Edge 用户目录 %s 里有 lockfile，说明它正被一个 Edge 实例占用（且该实例没开调试端口）。"
@@ -270,42 +340,35 @@ def profile_blockers(user_data, port, mains=None):
     return None
 
 
+def _dedicated_profile_dir(cfg):
+    """脚本专用用户目录：**只认** CSU_EDGE_DEDICATED_USER_DATA；未配置时落到
+    %LOCALAPPDATA%\\csu-daka-edge。
+
+    注意这里**不**回落到 ``edge_user_data``：那个目录可能是用户日常 Edge 正在用的，
+    回落到它就等于回到「两个实例抢一个 profile」的死局。
+    """
+    return (cfg.get("edge_dedicated_user_data") or "").strip() or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "csu-daka-edge"
+    )
+
+
 def ensure_edge(cfg):
     """确保有一个开着远程调试端口的 Edge 可供附着；失败抛 DakaError(EXIT_CDP_FAILED)。
 
     返回值：成功拉起时返回 Edge 可执行文件路径；CDP 本来就活着时返回 ""。
+
+    用户**不需要**手工配置 ``--remote-debugging-port``：
+      * CDP 已活 → 直接附着；
+      * 否则用**脚本专用目录**拉起一个带调试端口的实例，与用户日常的 Edge 互不干扰。
     """
     cdp_url = cfg["cdp_url"]
     if cdp_alive(cdp_url):
         return ""
 
     port = cdp_port(cdp_url)
-    user_data = (cfg.get("edge_user_data") or "").strip()
     exe = find_edge(cfg)
     mains = edge_mains()
-
-    # 用户目录被另一个**没开调试端口**的 Edge 占着：再拉起一个也没用，
-    # 那个新进程只会把命令行转交给已有实例然后退出。直接报错，避免每轮都堆一个进程。
-    blockers = profile_blockers(user_data, port, mains)
-    if blockers:
-        raise DakaError(EXIT_CDP_FAILED, blockers)
-
-    # 通用场景：没配置用户目录，但有一个 Edge 主进程已在跑（安装版双击图标启动的
-    # 那个，命令行里通常没有 --user-data-dir，用的是默认目录）。它没开调试端口，
-    # 我们再拉一个带端口的 Edge 会落到同一个默认目录 → 转交 → 退出，端口永不出现。
-    # 所以这里也报可操作的错误，并建议换一个专用目录。
-    if not user_data and mains:
-        with_flag = [cl for _pid, cl in mains if "--remote-debugging-port" in cl]
-        if not with_flag:
-            default_dir = _default_profile_dir()
-            raise DakaError(
-                EXIT_CDP_FAILED,
-                "Edge 正在运行（%d 个实例），但都没带 --remote-debugging-port=%s，"
-                "而 .env 里没有配置 CSU_EDGE_USER_DATA，脚本若再拉起一个 Edge 会与之共用"
-                "默认用户目录（%s）而拿不到调试端口。请二选一：彻底退出所有 Edge 后重试；"
-                "或在 .env 里设置一个脚本专用的 CSU_EDGE_USER_DATA 目录。"
-                % (len(mains), port or 9222, default_dir or "默认目录"),
-            )
+    configured_dir = (cfg.get("edge_user_data") or "").strip()
 
     if not exe:
         raise DakaError(
@@ -320,20 +383,33 @@ def ensure_edge(cfg):
             "请手动以 --remote-debugging-port=%s 启动 Edge。" % (cdp_url, port or 9222),
         )
 
-    if user_data:
-        os.makedirs(user_data, exist_ok=True)
+    # 选目录：配置的目录若正被没开调试端口的 Edge 占着，就退到脚本专用目录，
+    # 而不是要求用户退出 Edge。只有专用目录本身也被占（自相矛盾）才报错。
+    user_data = configured_dir or _dedicated_profile_dir(cfg)
+    blockers = profile_blockers(user_data, port, mains)
+    if blockers and configured_dir:
+        LOG.warning("配置的 CSU_EDGE_USER_DATA 正被日常 Edge 占用，改用脚本专用目录：%s",
+                    _dedicated_profile_dir(cfg))
+        user_data = _dedicated_profile_dir(cfg)
+        blockers = profile_blockers(user_data, port, mains)
+    if blockers:
+        raise DakaError(EXIT_CDP_FAILED, blockers)
+
+    os.makedirs(user_data, exist_ok=True)
     args = [exe]
+    if needs_portable_flag(exe, mains):
+        args.append("--portable")
     if port:
         args.append("--remote-debugging-port=%d" % port)
     else:
         args.append("--remote-debugging-port")
-    if user_data:
-        args.append("--user-data-dir=%s" % os.path.abspath(user_data))
+    args.append("--user-data-dir=%s" % os.path.abspath(user_data))
     args.extend(["--no-first-run", "--no-default-browser-check"])
 
     LOG.info("CDP 端口不可用，自动拉起 Edge：%s", " ".join(args))
+    proc = None
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -346,13 +422,31 @@ def ensure_edge(cfg):
 
     timeout = float(cfg.get("edge_start_timeout_seconds") or 30)
     deadline = time.time() + timeout
+    launcher_gone_at = None
     while time.time() < deadline:
         time.sleep(_POLL_INTERVAL)
         if cdp_alive(cdp_url):
-            LOG.info("Edge 已启动，CDP 就绪（%s）", cdp_url)
+            LOG.info("Edge 已启动，CDP 就绪（%s，用户目录 %s）", cdp_url, user_data)
             return exe
+        # 启动器进程可能正常地「派生真实进程后自己退出」，所以它退出本身不算失败；
+        # 但若退出后再等一段时间端口仍未出现，那就是没起来（便携版漏 --portable 的
+        # 典型表现：exit 0 静默退出，什么都没留下）。
+        if proc.poll() is not None and launcher_gone_at is None:
+            launcher_gone_at = time.time()
+            LOG.info("Edge 启动器进程已退出（exit %s），继续等 CDP 就绪…", proc.returncode)
+        if launcher_gone_at is not None and time.time() - launcher_gone_at >= _LAUNCHER_EXIT_GRACE:
+            break
+    if launcher_gone_at is not None and not cdp_alive(cdp_url):
+        raise DakaError(
+            EXIT_CDP_FAILED,
+            "Edge 启动后立即退出（exit %s），CDP 未就绪。多半是该二进制需要 --portable "
+            "但未被识别（便携版常见）。请先手动启动一次 Edge 让它保持运行，再运行本脚本；"
+            "或在 .env 里确认 CSU_EDGE_PATH 指向能正常启动的 msedge.exe。"
+            % proc.returncode,
+        )
     raise DakaError(
         EXIT_CDP_FAILED,
-        "拉起 Edge 后 %d 秒内 CDP 仍未就绪（%s）。请检查 CSU_EDGE_USER_DATA 是否被占用，"
-        "或手动以 --remote-debugging-port=%s 启动 Edge。" % (int(timeout), cdp_url, port or 9222),
+        "拉起 Edge 后 %d 秒内 CDP 仍未就绪（%s）。请检查用户目录 %s 是否被占用，"
+        "或手动以 --remote-debugging-port=%s 启动 Edge。"
+        % (int(timeout), cdp_url, user_data, port or 9222),
     )
