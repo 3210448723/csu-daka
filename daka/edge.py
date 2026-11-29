@@ -54,7 +54,10 @@ APP_PATHS_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe
 _POLL_INTERVAL = 1.0
 
 # 启动器进程退出后，再给 CDP 多少秒出现（启动器可能正常地派生真实进程后自己退出）
-_LAUNCHER_EXIT_GRACE = 8.0
+# 启动器进程退出后，再给 CDP 多久出现。安装版的启动器会一直活着直到浏览器退出，
+# 所以这个宽限只对「启动器很快退出」的情况生效：便携版漏 --portable 时约 2 秒内
+# exit 0；正常「派生真实进程后自己退出」的启动器，端口通常 1 秒内就起来。
+_LAUNCHER_EXIT_GRACE = 4.0
 
 # Chromium 在用户目录根写的「我被占用」标记文件（不同发行版名字不同，都认）
 _LOCKFILE_NAMES = ("lockfile", "lockfile.tmp", "SingletonLock", "SingletonCookie", "SingletonSocket")
@@ -290,7 +293,12 @@ def _launcher_has_portable(path):
 
 
 def needs_portable_flag(exe, mains=None):
-    """判断该 msedge.exe 是否需要 ``--portable`` 才能正常启动。"""
+    """判断该 msedge.exe 是否需要 ``--portable`` 才能正常启动。
+
+    这只是一个**快速路径提示**，不是正确性的来源：线索来自正在运行的实例命令行
+    或二进制旁边的便携启动器。线索不足时返回 False，``ensure_edge`` 会先按普通方式
+    拉起，失败再带 ``--portable`` 重试，所以推断漏掉也不会影响结果。
+    """
     mains = edge_mains() if mains is None else mains
     exe_key = os.path.normcase(os.path.abspath(exe)) if exe else None
     for _pid, cl in mains:
@@ -396,53 +404,64 @@ def ensure_edge(cfg):
         raise DakaError(EXIT_CDP_FAILED, blockers)
 
     os.makedirs(user_data, exist_ok=True)
-    args = [exe]
-    if needs_portable_flag(exe, mains):
-        args.append("--portable")
+    base_args = ["--no-first-run", "--no-default-browser-check"]
     if port:
-        args.append("--remote-debugging-port=%d" % port)
+        base_args.append("--remote-debugging-port=%d" % port)
     else:
-        args.append("--remote-debugging-port")
-    args.append("--user-data-dir=%s" % os.path.abspath(user_data))
-    args.extend(["--no-first-run", "--no-default-browser-check"])
-
-    LOG.info("CDP 端口不可用，自动拉起 Edge：%s", " ".join(args))
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0),
-        )
-    except OSError as e:
-        raise DakaError(EXIT_CDP_FAILED, "拉起 Edge 失败：%s" % e)
+        base_args.append("--remote-debugging-port")
+    base_args.append("--user-data-dir=%s" % os.path.abspath(user_data))
 
     timeout = float(cfg.get("edge_start_timeout_seconds") or 30)
-    deadline = time.time() + timeout
-    launcher_gone_at = None
-    while time.time() < deadline:
-        time.sleep(_POLL_INTERVAL)
-        if cdp_alive(cdp_url):
-            LOG.info("Edge 已启动，CDP 就绪（%s，用户目录 %s）", cdp_url, user_data)
-            return exe
+
+    # 第 1 次：按已知线索决定要不要 --portable（运行中实例 / 旁边的启动器）。
+    # 若启动器静默退出而 CDP 始终不起（便携版漏 --portable 的典型表现），不报错，
+    # 而是带上 --portable 再试一次——这样对任何便携包都成立，且对安装版无害
+    # （安装版第一次就能起来，根本走不到重试）。
+    want_portable = needs_portable_flag(exe, mains)
+    attempts = [want_portable, True] if not want_portable else [True]
+    last_exit = None
+    for idx, with_portable in enumerate(attempts, 1):
+        args = [exe] + (["--portable"] if with_portable else []) + base_args
+        LOG.info("CDP 端口不可用，自动拉起 Edge（第 %d 次）：%s", idx, " ".join(args))
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+        except OSError as e:
+            raise DakaError(EXIT_CDP_FAILED, "拉起 Edge 失败：%s" % e)
+
         # 启动器进程可能正常地「派生真实进程后自己退出」，所以它退出本身不算失败；
-        # 但若退出后再等一段时间端口仍未出现，那就是没起来（便携版漏 --portable 的
-        # 典型表现：exit 0 静默退出，什么都没留下）。
-        if proc.poll() is not None and launcher_gone_at is None:
-            launcher_gone_at = time.time()
-            LOG.info("Edge 启动器进程已退出（exit %s），继续等 CDP 就绪…", proc.returncode)
-        if launcher_gone_at is not None and time.time() - launcher_gone_at >= _LAUNCHER_EXIT_GRACE:
-            break
-    if launcher_gone_at is not None and not cdp_alive(cdp_url):
+        # 但若退出后再等一段时间端口仍未出现，那就是这次没起来。
+        deadline = time.time() + timeout
+        launcher_gone_at = None
+        while time.time() < deadline:
+            time.sleep(_POLL_INTERVAL)
+            if cdp_alive(cdp_url):
+                LOG.info("Edge 已启动，CDP 就绪（%s，用户目录 %s）", cdp_url, user_data)
+                return exe
+            if proc.poll() is not None and launcher_gone_at is None:
+                launcher_gone_at = time.time()
+                LOG.info("Edge 启动器进程已退出（exit %s），继续等 CDP 就绪…", proc.returncode)
+            if launcher_gone_at is not None and time.time() - launcher_gone_at >= _LAUNCHER_EXIT_GRACE:
+                break
+        if cdp_alive(cdp_url):
+            return exe
+        last_exit = proc.poll()
+        if idx < len(attempts):
+            LOG.info("本次拉起未产生调试端口，改用 --portable 重试一次")
+
+    if last_exit is not None:
         raise DakaError(
             EXIT_CDP_FAILED,
-            "Edge 启动后立即退出（exit %s），CDP 未就绪。多半是该二进制需要 --portable "
-            "但未被识别（便携版常见）。请先手动启动一次 Edge 让它保持运行，再运行本脚本；"
-            "或在 .env 里确认 CSU_EDGE_PATH 指向能正常启动的 msedge.exe。"
-            % proc.returncode,
+            "Edge 启动后立即退出（exit %s），CDP 未就绪。请确认 CSU_EDGE_PATH 指向的 msedge.exe "
+            "能正常启动（可在命令行手动运行它看看），或换一个 CSU_EDGE_USER_DATA 目录。"
+            % last_exit,
         )
     raise DakaError(
         EXIT_CDP_FAILED,
