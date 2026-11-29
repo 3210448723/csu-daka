@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""路径常量、默认配置、环境变量与配置文件加载。
+"""默认配置与 .env 加载（单一配置文件）。
 
-配置优先级（后者覆盖前者）：
+配置只有一个来源：仓库根目录的 ``.env``（复制 ``.env.example`` 得到）。
+读取顺序：
+
     1. DEFAULT_CONFIG（本文件内的安全默认值）
-    2. csu_daka_config.json（可选，用户自建）
-    3. .env / 系统环境变量（存放账号、密码、邮箱授权码等敏感信息）
+    2. 真实环境变量 / ``.env``（后者不覆盖前者，符合十二要素约定）
 
-所有敏感信息（学号、密码、邮箱授权码）都**不写进代码**，只从 .env 读取。
+所有敏感信息（学号、密码、邮箱授权码）以及**与本机环境耦合的信息**
+（Edge 安装路径、用户目录、调试端口、Python 解释器）都只放在 ``.env``，
+代码里不出现任何本机路径。``.env`` 已被 ``.gitignore`` 排除。
 """
 
-import json
 import os
 
 from dotenv import load_dotenv
@@ -22,17 +24,21 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 
-CONFIG_PATH = os.path.join(BASE_DIR, "csu_daka_config.json")
-
 ENV_PATH = os.path.join(BASE_DIR, ".env")
 
 
 DEFAULT_CONFIG = {
-    # 浏览器 / CDP
+    # ---- 浏览器 / CDP ----
     "cdp_url": "http://127.0.0.1:9222",
+    "edge_path": "",                 # msedge.exe 完整路径；留空则自动探测
+    "edge_user_data": os.path.join(
+        os.environ.get("LOCALAPPDATA") or BASE_DIR, "csu-daka-edge"
+    ),
+    "edge_autostart": True,          # CDP 不可用时自动拉起 Edge
+    "edge_start_timeout_seconds": 30, # 拉起后等 CDP 就绪的上限
+    # ---- 站点 ----
     "h5_base": "https://zhxg.csu.edu.cn/znzhxgpt_h5/",
     "api_base_qxj": "https://zhxg.csu.edu.cn/znzhxgpt/qxj",
-    # CAS 统一身份认证（自动填充账号密码用）
     "cas_login_url": (
         "https://ca.csu.edu.cn/authserver/login"
         "?service=https://zhxg.csu.edu.cn/fdcwonsun/caslogin_h5.jsp"
@@ -43,26 +49,27 @@ DEFAULT_CONFIG = {
         "(KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36 "
         "MicroMessenger/8.0.40"
     ),
-    # 打卡坐标与地址（lx != "2" 时不校验范围，但接口仍要这两个字段）
+    # ---- 打卡位置（lx != "2" 时不校验范围，但接口仍要这两个字段）----
     "latitude": 28.1690,
     "longitude": 112.9300,
     "dkdz": "中南大学",
-    # 时间窗
-    "window_override": "",          # 非空则忽略接口返回的 dksjfw，如 "20:00-23:30"
-    "reserve_minutes": 10,          # 距窗口两端至少预留的分钟数
-    "keepalive_interval_seconds": 900,   # 等待期间的保活探测间隔
-    "log_keep_days": 30,            # 保留最近多少天的日志文件，0 表示不清理
-    # 重试与熔断
-    "max_retry": 3,                 # 单次打卡失败后最多重试次数（总尝试 = 1 + max_retry）
+    # ---- 时间窗 ----
+    "window_override": "",           # 非空则忽略接口返回的 dksjfw，如 "20:00-23:30"
+    "reserve_minutes": 10,           # 距窗口两端至少预留的分钟数
+    "keepalive_interval_seconds": 900,   # 长等待期间登录态探活间隔
+    "keepalive_probe_enabled": True,     # 探活失败是否自动重新登录
+    "log_keep_days": 30,             # 保留最近多少天的日志文件，0 表示不清理
+    # ---- 重试与熔断 ----
+    "max_retry": 3,                  # 单次打卡失败后最多重试次数（总尝试 = 1 + max_retry）
     "retry_delay_seconds": 60,
-    "backoff_max_seconds": 1800,    # 常驻循环指数退避上限
-    "max_consecutive_failures": 5,  # 连续失败多少轮后熔断退出（禁止无限重试）
-    # 登录
-    "login_timeout_seconds": 600,   # 首次需人工过 CAS 验证码的等待上限
+    "backoff_max_seconds": 1800,     # 常驻循环指数退避上限
+    "max_consecutive_failures": 5,   # 连续失败多少轮后熔断退出（禁止无限重试）
+    # ---- 登录 ----
+    "login_timeout_seconds": 600,    # 首次需人工过 CAS 验证码的等待上限
     "cas_autofill": True,           # 有账号密码时尝试自动填充 CAS 表单
-    "username": "",                 # 从 .env 的 CSU_USERNAME 读取
-    "password": "",                 # 从 .env 的 CSU_PASSWORD 读取
-    # 邮件通知
+    "username": "",                  # 从 .env 的 CSU_USERNAME 读取
+    "password": "",                  # 从 .env 的 CSU_PASSWORD 读取
+    # ---- 邮件通知 ----
     "mail_enabled": True,
     "mail_smtp_host": "smtp.qq.com",
     "mail_smtp_port": 465,
@@ -71,100 +78,118 @@ DEFAULT_CONFIG = {
     "mail_from_pwd": "",            # 从 .env 的 MAIL_FROM_PWD 读取（QQ 邮箱授权码）
     "mail_to_addr": [],             # 从 .env 的 MAIL_TO_ADDR 读取（逗号分隔）
     "notify_on_success": False,
-    # 本地状态
+    # ---- 本地状态 ----
     "state_path": os.path.join(BASE_DIR, "daka_state.json"),
-    # 其它
+    # ---- 其它 ----
     "dklb_default": "PA",
+    "python_exe": "",                # 仅 run_daka.bat 读取（CSU_PYTHON）；Python 侧不使用
 }
 
 
-def _env_str(name, default=""):
-    value = os.environ.get(name)
-    return default if value is None else value.strip()
+# 环境变量名 -> (配置键, 类型)。类型决定解析方式：str / int / float / bool / list
+ENV_MAP = {
+    "CSU_USERNAME": ("username", "str"),
+    "CSU_PASSWORD": ("password", "str"),
+    "CSU_CDP_URL": ("cdp_url", "str"),
+    "CSU_EDGE_PATH": ("edge_path", "str"),
+    "CSU_EDGE_USER_DATA": ("edge_user_data", "str"),
+    "CSU_EDGE_AUTOSTART": ("edge_autostart", "bool"),
+    "CSU_EDGE_START_TIMEOUT": ("edge_start_timeout_seconds", "int"),
+    "CSU_H5_BASE": ("h5_base", "str"),
+    "CSU_API_BASE": ("api_base_qxj", "str"),
+    "CSU_CAS_LOGIN_URL": ("cas_login_url", "str"),
+    "CSU_USER_AGENT": ("user_agent", "str"),
+    "CSU_LATITUDE": ("latitude", "float"),
+    "CSU_LONGITUDE": ("longitude", "float"),
+    "CSU_DKDZ": ("dkdz", "str"),
+    "CSU_DKLB": ("dklb_default", "str"),
+    "CSU_WINDOW": ("window_override", "str"),
+    "CSU_RESERVE_MINUTES": ("reserve_minutes", "int"),
+    "CSU_KEEPALIVE_SECONDS": ("keepalive_interval_seconds", "int"),
+    "CSU_KEEPALIVE_PROBE": ("keepalive_probe_enabled", "bool"),
+    "CSU_LOG_KEEP_DAYS": ("log_keep_days", "int"),
+    "CSU_MAX_RETRY": ("max_retry", "int"),
+    "CSU_RETRY_DELAY_SECONDS": ("retry_delay_seconds", "int"),
+    "CSU_BACKOFF_MAX_SECONDS": ("backoff_max_seconds", "int"),
+    "MAX_CONSECUTIVE_FAILURES": ("max_consecutive_failures", "int"),
+    "CSU_LOGIN_TIMEOUT_SECONDS": ("login_timeout_seconds", "int"),
+    "CSU_CAS_AUTOFILL": ("cas_autofill", "bool"),
+    "CSU_STATE_PATH": ("state_path", "str"),
+    "CSU_PYTHON": ("python_exe", "str"),
+    "MAIL_ENABLED": ("mail_enabled", "bool"),
+    "MAIL_SMTP_HOST": ("mail_smtp_host", "str"),
+    "MAIL_SMTP_PORT": ("mail_smtp_port", "int"),
+    "MAIL_FROM_NAME": ("mail_from_name", "str"),
+    "MAIL_FROM_ADDR": ("mail_from_addr", "str"),
+    "MAIL_FROM_PWD": ("mail_from_pwd", "str"),
+    "MAIL_TO_ADDR": ("mail_to_addr", "list"),
+    "MAIL_NOTIFY_ON_SUCCESS": ("notify_on_success", "bool"),
+}
 
 
-def _env_int(name, default):
-    value = _env_str(name)
-    if not value:
-        return default
-    try:
-        return int(value)
-    except ValueError:
-        LOG.warning("环境变量 %s=%r 不是整数，忽略", name, value)
-        return default
+_TRUE_WORDS = {"1", "true", "yes", "on", "y"}
+_FALSE_WORDS = {"0", "false", "no", "off", "n"}
 
 
-def _env_float(name, default):
-    value = _env_str(name)
-    if not value:
-        return default
-    try:
-        return float(value)
-    except ValueError:
-        LOG.warning("环境变量 %s=%r 不是数字，忽略", name, value)
-        return default
+def _parse(value, kind, name, default):
+    """把字符串环境变量转成目标类型；非法值告警并用默认值。"""
+    if kind == "int":
+        try:
+            return int(value)
+        except ValueError:
+            LOG.warning("环境变量 %s=%r 不是整数，忽略", name, value)
+    elif kind == "float":
+        try:
+            return float(value)
+        except ValueError:
+            LOG.warning("环境变量 %s=%r 不是数字，忽略", name, value)
+    elif kind == "bool":
+        low = value.lower()
+        if low in _TRUE_WORDS:
+            return True
+        if low in _FALSE_WORDS:
+            return False
+        LOG.warning("环境变量 %s=%r 不是布尔值，忽略", name, value)
+    elif kind == "list":
+        items = [x.strip() for x in value.replace(";", ",").split(",")]
+        return [x for x in items if x] or default
+    return value
 
 
-def _env_bool(name, default):
-    value = _env_str(name).lower()
-    if not value:
-        return default
-    if value in ("1", "true", "yes", "on", "y"):
-        return True
-    if value in ("0", "false", "no", "off", "n"):
-        return False
-    LOG.warning("环境变量 %s=%r 不是布尔值，忽略", name, value)
-    return default
+def apply_env(cfg):
+    """把 .env / 系统环境变量里的值合并进 cfg（就地修改并返回）。
 
-
-def _env_list(name, default):
-    value = _env_str(name)
-    if not value:
-        return default
-    items = [x.strip() for x in value.replace(";", ",").split(",")]
-    return [x for x in items if x] or default
-
-
-def apply_env_overrides(cfg):
-    """把 .env / 系统环境变量里的值合并进 cfg（就地修改并返回）。"""
-    cfg["username"] = _env_str("CSU_USERNAME", cfg.get("username") or "")
-    cfg["password"] = _env_str("CSU_PASSWORD", cfg.get("password") or "")
-    cfg["cdp_url"] = _env_str("CSU_CDP_URL", cfg.get("cdp_url") or "")
-    cfg["latitude"] = _env_float("CSU_LATITUDE", cfg.get("latitude"))
-    cfg["longitude"] = _env_float("CSU_LONGITUDE", cfg.get("longitude"))
-    cfg["dkdz"] = _env_str("CSU_DKDZ", cfg.get("dkdz") or "")
-    cfg["mail_from_name"] = _env_str("MAIL_FROM_NAME", cfg.get("mail_from_name") or "")
-    cfg["mail_from_addr"] = _env_str("MAIL_FROM_ADDR", cfg.get("mail_from_addr") or "")
-    cfg["mail_from_pwd"] = _env_str("MAIL_FROM_PWD", cfg.get("mail_from_pwd") or "")
-    cfg["mail_to_addr"] = _env_list("MAIL_TO_ADDR", cfg.get("mail_to_addr") or [])
-    cfg["mail_enabled"] = _env_bool("MAIL_ENABLED", bool(cfg.get("mail_enabled", True)))
-    cfg["notify_on_success"] = _env_bool(
-        "MAIL_NOTIFY_ON_SUCCESS", bool(cfg.get("notify_on_success", False))
-    )
-    cfg["max_consecutive_failures"] = _env_int(
-        "MAX_CONSECUTIVE_FAILURES", int(cfg.get("max_consecutive_failures", 5))
-    )
+    空字符串视为「未设置」，不会把默认值覆盖成空。
+    """
+    for name, (key, kind) in ENV_MAP.items():
+        raw = os.environ.get(name)
+        if raw is None:
+            continue
+        value = raw.strip()
+        if not value:
+            continue
+        parsed = _parse(value, kind, name, cfg.get(key))
+        if parsed is None:
+            continue
+        cfg[key] = parsed
     return cfg
 
 
-def load_config(path=CONFIG_PATH):
-    """加载配置：默认值 -> JSON -> .env/环境变量。"""
-    # override=False：真实环境变量优先于 .env，符合十二要素约定
-    if os.path.isfile(ENV_PATH):
-        load_dotenv(ENV_PATH, override=False)
+def load_config(env_path=None):
+    """加载配置：默认值 -> .env / 环境变量。
 
+    ``env_path`` 指向 .env 文件（默认仓库根的 ``.env``）；不存在的路径会被跳过。
+    """
+    path = env_path or ENV_PATH
+    if os.path.isfile(path):
+        load_dotenv(path, override=False)     # 真实环境变量优先于 .env
     cfg = dict(DEFAULT_CONFIG)
-    if path and os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                user_cfg = json.load(f)
-            if isinstance(user_cfg, dict):
-                cfg.update(user_cfg)
-                LOG.info("已加载配置文件：%s", path)
-        except Exception as e:
-            LOG.warning("配置文件读取失败（忽略，用默认值）：%s", e)
+    apply_env(cfg)
 
-    apply_env_overrides(cfg)
+    # 相对路径的 state_path 按仓库根补全，避免受当前工作目录影响
+    sp = cfg.get("state_path") or ""
+    if sp and not os.path.isabs(sp):
+        cfg["state_path"] = os.path.join(BASE_DIR, sp)
 
     # 收件人为空时默认发给自己，避免配了发件人却静默不发
     if not cfg.get("mail_to_addr") and cfg.get("mail_from_addr"):

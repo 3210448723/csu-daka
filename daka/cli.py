@@ -7,7 +7,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 
-from .config import CONFIG_PATH, LOG_DIR, load_config
+from .config import ENV_PATH, LOG_DIR, load_config
 from .errors import DakaError
 from .logger import LOG
 from .runner import run, run_loop
@@ -76,7 +76,7 @@ def main():
     parser.add_argument("--window", default="", help='临时覆盖时间窗，如 "20:00-23:30"')
     parser.add_argument("--dry-run", action="store_true", help="只演练，不实际打卡")
     parser.add_argument("--no-mail", action="store_true", help="不发送邮件通知")
-    parser.add_argument("--config", default=CONFIG_PATH, help="配置文件路径")
+    parser.add_argument("--config", default=ENV_PATH, help=".env 文件路径（默认仓库根目录的 .env）")
     args = parser.parse_args()
 
     setup_logging()

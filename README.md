@@ -2,7 +2,7 @@
 
 中南大学学工系统（znzhxgpt）H5 端「学工打卡」自动化脚本。
 
-脚本通过 CDP 连接本机已登录的 Edge 浏览器，复用浏览器里的登录态，在每天合法打卡时间窗内随机挑一个时刻自动提交打卡，并在失败时发邮件通知。
+脚本通过 CDP 连接本机 Edge 浏览器，复用浏览器里的登录态，在每天合法打卡时间窗内随机挑一个时刻自动提交打卡，并在失败时发邮件通知。
 
 > **仅供个人学习与自用**。请自行确认符合学校相关规定，因使用本脚本产生的一切后果由使用者承担。
 
@@ -14,9 +14,11 @@
 - **复用真实浏览器**：通过 CDP 连接 Edge，登录态由浏览器自己维护，打卡请求由页面自身 JS 发出。
 - **自动登录**：配置了学号密码后，登录态失效时会自动填充 CAS 登录页并提交。已实测：填表 → 提交 → 约 2 秒跳回首页并拿到 `token`，全程无需人工干预（该账号当前不要求图形验证码）。若页面要求验证码，脚本会等你手工填完再自动提交；没配凭据或自动登录失败则回落到手工登录。
 - **窗口内随机**：在接口返回的打卡时间窗两端各预留 N 分钟（默认 10 分钟），中间随机取时刻，避免每天固定时间点。
+- **Edge 自动拉起**：CDP 端口不可用时按 `.env` 里的 `CSU_EDGE_PATH` / `CSU_EDGE_USER_DATA` 自动启动 Edge；若用户目录正被另一个 Edge 占着，直接报错并给出处理建议，**不会**反复拉起进程堆积。
+- **页面用完即关，不常驻**：只在查状态、打卡、探活这几秒钟里开一个标签页，用完立即关掉；长等待期间纯休眠，不占内存。
 - **不会重复打卡**：服务端 `sfydk=1` 直接跳过；接口异常时用本地 `daka_state.json` 兜底。
 - **禁止无限重试**：单次打卡最多 `1 + max_retry` 次；常驻模式连续失败 `max_consecutive_failures` 轮即发邮件并熔断退出。
-- **凭据与代码分离**：学号、密码、邮箱授权码全部放 `.env`，代码里没有任何个人信息。
+- **单一配置文件**：所有配置——账号密码、邮箱授权码、Edge 安装路径、用户目录——都只放在 `.env` 里，代码和启动脚本中没有任何本机路径。
 
 ---
 
@@ -26,10 +28,11 @@
 
 ```bash
 pip install -r requirements.txt
-python -m playwright install chromium   # 仅在需要脚本自建浏览器时用；本项目连的是本机 Edge，通常可跳过
 ```
 
-### 2. 配置凭据
+本项目连接的是本机 Edge，不需要 `playwright install` 下载浏览器。
+
+### 2. 配置
 
 ```bash
 copy .env.example .env
@@ -42,15 +45,22 @@ CSU_USERNAME=你的学号
 CSU_PASSWORD=你的密码
 ```
 
+Edge 路径一般不用填——留空会按 注册表 → 常见安装目录 → PATH 自动查找。只有当 Edge 装在非标准位置（如便携版）时才需要指定：
+
+```ini
+CSU_EDGE_PATH=D:\software\edge\Edge\APP\msedge.exe
+CSU_EDGE_USER_DATA=D:\software\edge\Edge\Data
+```
+
 ### 3. 启动
 
-双击 `run_daka.bat`。
+双击 `run_daka.bat`，或命令行运行 `python csu_daka.py --loop`。
 
 首次运行会：
-1. 检查 Edge 是否以 `--remote-debugging-port=9222` 运行，没有就自动拉起；
-2. 打开学工系统 H5 页面；
+1. 检查 Edge 是否以调试端口运行，没有就按配置自动拉起；
+2. 打开一个短命标签页访问学工系统；
 3. 若登录态无效，自动填充账号密码登录；失败则暂停等你手工登录（最多 600 秒）；
-4. 进入常驻模式，在打卡窗口内随机时刻打卡。
+4. 算出今天窗口内的随机打卡时刻，**关掉标签页**纯休眠；到点再开新页面打卡，打完即关。
 
 ---
 
@@ -67,7 +77,7 @@ CSU_PASSWORD=你的密码
 | `python csu_daka.py --loop` | 常驻模式（`run_daka.bat` 用的就是这个） |
 | `python csu_daka.py --window "20:00-23:30"` | 手动指定打卡时间窗，覆盖接口返回值 |
 | `python csu_daka.py --no-mail` | 本次运行不发任何邮件 |
-| `python csu_daka.py --config other.json` | 使用指定配置文件 |
+| `python csu_daka.py --config other.env` | 使用指定的 .env 文件 |
 
 ---
 
@@ -76,8 +86,8 @@ CSU_PASSWORD=你的密码
 | 码 | 含义 |
 | --- | --- |
 | 0 | 成功（已打卡 / 今天已打过 / 正常结束） |
-| 1 | 打卡失败 |
-| 2 | CDP 连接失败（Edge 没开调试端口） |
+| 1 | 打卡失败 / 熔断退出 |
+| 2 | CDP 连接失败（Edge 没开调试端口且自动拉起失败） |
 | 3 | 登录超时 / 登录态无效 |
 | 4 | 当前不在打卡范围 |
 | 5 | 网络异常 |
@@ -90,62 +100,81 @@ CSU_PASSWORD=你的密码
 
 ```
 csu-daka/
-├── csu_daka.py              # 兼容启动器（老用法 python csu_daka.py 仍可用）
-├── csu_daka_config.json     # 非敏感配置（坐标、时间窗、重试次数等）
-├── .env                     # 敏感配置（学号/密码/邮箱授权码），不进 git
-├── .env.example             # 配置模板
-├── run_daka.bat             # 常驻启动器（自动拉 Edge + 指数退避重启）
+├── csu_daka.py              # 兼容启动器（python csu_daka.py ...）
+├── .env                     # 唯一配置文件（含凭据与本机路径），不进 git
+├── .env.example             # 配置模板（含全部可配项说明）
+├── run_daka.bat             # 常驻启动器（薄封装 + 指数退避重启）
 ├── requirements.txt
 ├── logs/                    # 运行日志，按天切分，保留 30 天
 ├── daka_state.json          # 本地打卡状态（防重复打卡兜底）
 └── daka/                    # 实现
     ├── cli.py               # 命令行入口
-    ├── config.py            # 配置加载（默认值 → JSON → .env）
+    ├── config.py            # 默认值 + .env 加载（ENV_MAP）
+    ├── edge.py              # Edge 可执行文件探测、CDP 探活、自动拉起
     ├── auth.py              # 登录态探测 / CAS 自动填充
-    ├── browser.py           # CDP 连接与页面生命周期
+    ├── browser.py           # CDP 连接与页面生命周期（短会话）
     ├── api.py               # 打卡相关接口
     ├── crypto.py            # DES-ECB 加密（与前端一致）
     ├── jsscripts.py         # 注入页面的 JS
     ├── timewin.py           # 时间窗解析与随机取时刻
-    ├── runner.py            # 打卡主流程与常驻循环
+    ├── runner.py            # 打卡主流程与常驻循环（plan → sleep → act）
     ├── state.py             # 本地状态持久化
     ├── notify.py            # 邮件通知
+    ├── logger.py            # 日志器
     └── errors.py            # 退出码与异常类型
 ```
 
 ---
 
-## 配置项
+## 配置项（`.env`）
 
-### `.env`（敏感，不进 git）
+完整模板见 [`.env.example`](.env.example)，这里只列常用的。所有项都可省略，省略即用默认值。
+
+### 凭据
 
 | 键 | 说明 |
 | --- | --- |
-| `CSU_USERNAME` / `CSU_PASSWORD` | 统一身份认证账号密码，用于自动登录 |
-| `CSU_LATITUDE` / `CSU_LONGITUDE` | 打卡坐标 |
-| `CSU_DKDZ` | 打卡地址文字 |
-| `CSU_CDP_URL` | Edge 调试地址，默认 `http://127.0.0.1:9222` |
-| `MAIL_ENABLED` | 是否启用邮件通知 |
-| `MAIL_FROM_ADDR` / `MAIL_FROM_PWD` | 发件邮箱与 SMTP 授权码 |
-| `MAIL_TO_ADDR` | 收件人，逗号分隔；留空则发给自己 |
-| `MAIL_NOTIFY_ON_SUCCESS` | 成功时是否也发邮件，默认否 |
-| `MAX_CONSECUTIVE_FAILURES` | 连续失败多少轮后熔断退出，默认 5 |
+| `CSU_USERNAME` / `CSU_PASSWORD` | 统一身份认证账号密码，用于自动登录；留空则回落手工登录 |
 
-### `csu_daka_config.json`（非敏感，可提交）
+### 浏览器（本机相关，必须放 `.env`）
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `reserve_minutes` | 10 | 距时间窗两端至少预留的分钟数 |
-| `max_retry` | 3 | 单次打卡最多重试次数 |
-| `retry_delay_seconds` | 60 | 单次打卡重试间隔 |
-| `backoff_max_seconds` | 1800 | 常驻模式失败退避上限 |
-| `max_consecutive_failures` | 5 | 连续失败熔断阈值 |
-| `keepalive_interval_seconds` | 900 | 等待期间登录态探活间隔 |
-| `login_timeout_seconds` | 600 | 等待人工登录的超时 |
-| `log_keep_days` | 30 | 日志保留天数，0 表示不清理 |
-| `cas_autofill` | true | 是否启用 CAS 自动填充登录 |
-| `window_override` | "" | 手动指定时间窗，如 `20:00-23:30` |
-| `dklb_default` | "PA" | 打卡类别默认值 |
+| `CSU_CDP_URL` | `http://127.0.0.1:9222` | Edge 远程调试地址 |
+| `CSU_EDGE_PATH` | 空 | `msedge.exe` 完整路径；留空按 注册表 → 常见目录 → PATH 自动探测 |
+| `CSU_EDGE_USER_DATA` | `%LOCALAPPDATA%\csu-daka-edge` | 调试实例的用户目录；同一目录同一时间只能被一个 Edge 实例占用 |
+| `CSU_EDGE_AUTOSTART` | `true` | CDP 不可用时是否自动拉起 Edge |
+| `CSU_EDGE_START_TIMEOUT` | `30` | 拉起后等 CDP 就绪的上限（秒） |
+| `CSU_PYTHON` | 空 | 仅供 `run_daka.bat` 使用的解释器路径；留空则用 `.venv` 或 PATH 里的 `python` |
+
+### 时间窗与保活
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `CSU_RESERVE_MINUTES` | `10` | 距时间窗两端至少预留的分钟数 |
+| `CSU_KEEPALIVE_SECONDS` | `900` | 长等待期间登录态探活间隔（秒）；探活时才开标签页 |
+| `CSU_KEEPALIVE_PROBE` | `true` | 探活失败时是否自动重新登录 |
+| `CSU_WINDOW` | 空 | 手动指定时间窗（如 `20:00-23:30`），留空用接口返回的 |
+
+### 重试与熔断
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `CSU_MAX_RETRY` | `3` | 单次打卡最多重试次数（总尝试 = 1 + 3） |
+| `CSU_RETRY_DELAY_SECONDS` | `60` | 单次打卡重试间隔 |
+| `CSU_BACKOFF_MAX_SECONDS` | `1800` | 常驻模式失败退避上限 |
+| `MAX_CONSECUTIVE_FAILURES` | `5` | 连续失败多少轮后熔断退出 |
+
+### 位置与邮件
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `CSU_LATITUDE` / `CSU_LONGITUDE` | `28.1690` / `112.9300` | 打卡坐标 |
+| `CSU_DKDZ` | `中南大学` | 打卡地址文字 |
+| `MAIL_ENABLED` | `true` | 是否启用邮件通知 |
+| `MAIL_FROM_ADDR` / `MAIL_FROM_PWD` | 空 | 发件邮箱与 SMTP 授权码 |
+| `MAIL_TO_ADDR` | 发件人自己 | 收件人，逗号分隔 |
+| `MAIL_NOTIFY_ON_SUCCESS` | `false` | 成功时是否也发邮件 |
 
 ---
 
@@ -154,70 +183,27 @@ csu-daka/
 **Q：`--check` 报登录态无效？**
 运行 `python csu_daka.py --login`，在打开的页面里手工登录一次。登录态会保存在 Edge 用户目录，之后自动复用。
 
-**Q：提示「30 秒后 9222 端口仍未就绪」？**
-Edge 已经在跑但没开调试端口。**彻底退出 Edge**（任务管理器里确认没有 `msedge.exe` 残留），再运行 `run_daka.bat`，它会用正确的参数重新拉起。
+**Q：提示「Edge 用户目录正被另一个 Edge 实例占用」？**
+你平时用的 Edge 和脚本的调试实例抢同一个用户目录。两种解法任选：① 彻底退出所有 Edge（任务管理器确认没有 `msedge.exe`），让脚本自己拉起；② 在 `.env` 里把 `CSU_EDGE_USER_DATA` 改成一个**专用目录**（推荐，这样脚本的 Edge 和你日常的 Edge 互不干扰）。
+
+**Q：Edge 装在非标准位置，脚本说找不到？**
+在 `.env` 里填 `CSU_EDGE_PATH=<msedge.exe 完整路径>`。
 
 **Q：邮件发不出去？**
 QQ 邮箱的 `MAIL_FROM_PWD` 必须是**授权码**，不是登录密码。在 QQ 邮箱「设置 → 账户 → POP3/SMTP 服务」里开启后生成。
 
 **Q：时间窗解析失败？**
-说明接口返回的 `dksjfw` 格式变了。用 `--window "20:00-23:30"` 手动指定，或在 `csu_daka_config.json` 里设 `window_override`。
+说明接口返回的 `dksjfw` 格式变了。用 `--window "20:00-23:30"` 手动指定，或在 `.env` 里设 `CSU_WINDOW`。
 
 **Q：日志里出现 `code=331 已打卡请勿重复打卡`，是失败吗？**
 不是。这是服务端在说「今天已经打过了」，属于幂等答复。脚本把 `331` 归入 `ALREADY_PUNCHED_CODES`，按**成功**处理：记录状态、不发失败邮件、不再重试。之所以要单独识别，是因为早期版本把它当普通失败，会白重试 3 次再发一封「打卡失败」的误报邮件。
 
-**Q：已经打过卡了，怎么再验证一次真实打卡？**
-服务端 `sfydk=1` 时脚本会直接跳过，这是正确的保护。要验证完整请求链路，直接调接口层即可（会收到 `331`，正好顺带验证幂等分支）：
+**Q：会不会残留很多标签页？会不会一直占内存？**
+不会残留：每次需要浏览器时只新建一个标签页并标记 `window.name`，用完立刻关闭；进程被强杀遗留的，下次启动会按标记回收。你自己开的标签页不受影响。
+不会常驻：长等待期间**不持有任何标签页**，只在每 `CSU_KEEPALIVE_SECONDS` 秒的探活瞬间开几秒再关掉。登录凭据存在 Edge 用户目录里，关页不会丢。
 
-```python
-# verify_punch.py（放在项目根目录，用完删掉）
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from daka.config import load_config
-from daka.browser import Browser
-from daka.auth import ensure_login
-from daka.api import fetch_dkbc, do_punch
-
-cfg = load_config()
-with Browser(cfg) as br:
-    ensure_login(br, interactive=True)
-    item = fetch_dkbc(br)
-    print("ITEM:", {k: item.get(k) for k in ("dkbc", "dksjfw", "lx", "sfydk", "sfmdk", "kdk")})
-    print("PUNCH:", do_punch(br, item))          # 期望 ok=True already=True msg=已打卡请勿重复打卡
-    print("AFTER:", fetch_dkbc(br).get("sfydk"))
-```
-
-**Q：会不会残留很多标签页？**
-不会。脚本每次运行只新建一个标签页并标记 `window.name`，退出时关闭自己创建的那个；进程被强杀遗留的标签页，下次启动会按标记回收。你手动开的标签页不受影响。
-
----
-
-## 推送到 GitHub（可选）
-
-本仓库已在本地初始化并完成首次提交（分支 `main`），**尚未配置远程**。要发布出去，自己执行下面几步即可。
-
-**第 1 步：在 GitHub 网页建一个空仓库**
-
-打开 <https://github.com/new>，填仓库名（例如 `csu-daka`），**不要勾选** "Add a README file" / ".gitignore" / "license"——本地已经有内容，空仓库才不会冲突。创建后拿到形如 `https://github.com/<你的用户名>/csu-daka.git` 的地址。
-
-**第 2 步：关联远程并推送**
-
-```bash
-cd D:\code\python\csu-daka
-git remote add origin https://github.com/<你的用户名>/csu-daka.git
-git push -u origin main
-```
-
-推送时会弹窗要求登录。GitHub 自 2021 年起**不再接受账号密码**，密码框里要填 **Personal Access Token**（<https://github.com/settings/tokens> → Generate new token (classic) → 勾选 `repo` 权限）。Token 只显示一次，建议用完就在同一页面撤销。
-
-**第 3 步：推送前再确认一遍没有泄露**
-
-```bash
-git status --short                    # 应为空
-git ls-files | findstr /i ".env"      # 只应出现 .env.example，不应出现 .env
-```
-
-`.env`、`daka_state.json`、`logs/`、`__pycache__/` 都写在 `.gitignore` 里，正常情况下不会被提交。**如果你曾经手动 `git add -f` 过 `.env`，请先执行 `git rm --cached .env` 再提交**——一旦真实凭据进入 git 历史，仅靠后续删除文件是清不掉的，必须用 `git filter-repo` 重写历史，并且**立即去 QQ 邮箱重置 SMTP 授权码**。
+**Q：连续失败熔断后要怎么恢复？**
+脚本以退出码 1 退出，`run_daka.bat` 会按 10s → 20s → … → 30 分钟的指数退避重新拉起它；每轮重新启动后熔断计数从 0 开始。如果你不希望自动重启，直接用 `python csu_daka.py --loop` 而不是 bat。
 
 ---
 

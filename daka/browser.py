@@ -7,6 +7,7 @@ import time
 from playwright.sync_api import sync_playwright
 
 from .crypto import des_encrypt
+from .edge import cdp_port, ensure_edge
 from .errors import EXIT_CDP_FAILED, EXIT_NETWORK, EXIT_PAGE_CLOSED, DakaError
 from .jsscripts import JS_FETCH, UA_OVERRIDE_JS
 from .logger import LOG
@@ -61,8 +62,8 @@ class Browser:
         return reaped
 
     def __enter__(self):
-        from playwright.sync_api import sync_playwright
-
+        # 先确保 Edge 开着调试端口（必要时按 .env 配置自动拉起），再附着
+        ensure_edge(self.cfg)
         self.pw = sync_playwright().start()
         try:
             self.browser = self.pw.chromium.connect_over_cdp(self.cfg["cdp_url"])
@@ -70,8 +71,8 @@ class Browser:
             self.pw.stop()
             raise DakaError(
                 EXIT_CDP_FAILED,
-                "连不上 Edge 的 CDP 端口 %s（请确认 Edge 已用 --remote-debugging-port=9222 启动）：%s"
-                % (self.cfg["cdp_url"], e),
+                "连不上 Edge 的 CDP 端口 %s（请确认 Edge 已用 --remote-debugging-port=%s 启动）：%s"
+                % (self.cfg["cdp_url"], cdp_port(self.cfg["cdp_url"]) or 9222, e),
             )
         ctxs = self.browser.contexts
         if not ctxs:
@@ -87,7 +88,7 @@ class Browser:
         self.page.add_init_script(
             "window.name = %s;" % json.dumps(self.PAGE_MARK)
         )
-        LOG.info("已附着到 Edge（%s），新建工作标签页（退出时自动关闭）", self.cfg["cdp_url"])
+        LOG.info("已附着到 Edge（%s），新建工作标签页（用完即关，不常驻）", self.cfg["cdp_url"])
         return self
 
     def __exit__(self, exc_type, exc, tb):

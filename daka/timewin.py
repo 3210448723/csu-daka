@@ -6,6 +6,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
+from .errors import EXIT_PUNCH_FAILED, DakaError
 from .logger import LOG
 
 
@@ -70,33 +71,15 @@ def seconds_until_next_window(window_text, reserve_minutes, now=None):
     return None
 
 
-def in_usable_window(window_text, reserve_minutes, now=None):
-    """当前时刻是否已落在「可用打卡区间」[start+预留, end-预留] 内。
-
-    跨零点窗口（如 23:00-01:00）需要同时看前一天与当天的区间。
-    """
-    now = now or datetime.now()
-    try:
-        start, end = parse_window(window_text)
-    except DakaError:
-        return False
-    low = start + int(reserve_minutes)
-    high = end - int(reserve_minutes)
-    if high <= low:
-        return False
-    base = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    for day in (-1, 0):
-        lo = base + timedelta(minutes=low + day * 24 * 60)
-        hi = base + timedelta(minutes=high + day * 24 * 60)
-        if lo <= now <= hi:
-            return True
-    return False
+def seconds_until(target):
+    """距离 target 还有多少秒（不小于 0）。"""
+    return max(0.0, (target - datetime.now()).total_seconds())
 
 
 def sleep_until(target):
     """分段睡眠到 target，便于日志观察与 Ctrl+C 响应。"""
     while True:
-        remaining = (target - datetime.now()).total_seconds()
+        remaining = seconds_until(target)
         if remaining <= 0:
             return
         chunk = min(remaining, 3600.0)
