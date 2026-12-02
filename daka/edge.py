@@ -360,6 +360,71 @@ def _dedicated_profile_dir(cfg):
     )
 
 
+def build_launch_args(exe, user_data, port, with_portable=False, headless=True):
+    """拼出一条完整的 Edge 启动命令行（纯函数，便于单测）。
+
+    ``headless=True`` 时加 ``--headless=new``。必须用 new 模式：旧 ``--headless``
+    在 Edge/Chromium 上已废弃，且对现代站点兼容性差。
+    """
+    args = [exe]
+    if with_portable:
+        args.append("--portable")
+    args.extend(["--no-first-run", "--no-default-browser-check"])
+    if headless:
+        args.append("--headless=new")
+    if port:
+        args.append("--remote-debugging-port=%d" % port)
+    else:
+        args.append("--remote-debugging-port")
+    args.append("--user-data-dir=%s" % os.path.abspath(user_data))
+    return args
+
+
+def launch_attempts(cfg, want_portable):
+    """列出 (with_portable, headless) 尝试序列。
+
+    顺序：先无头，失败再换有界面——回退只做一轮，不无限重试。
+    每一轮内部保留原有的「缺 --portable 时补一次」逻辑。
+    """
+    portable_seq = [True] if want_portable else [False, True]
+    headless_seq = [True, False] if cfg.get("edge_headless", True) else [False]
+    return [(p, h) for h in headless_seq for p in portable_seq]
+
+
+def cdp_is_headless(cdp_url, timeout=3.0):
+    """探测已附着的实例是不是无头：True/False，探测不了返回 None。"""
+    try:
+        raw = urlopen(cdp_url.rstrip("/") + "/json/version", timeout=timeout).read()
+    except (URLError, OSError, ValueError):
+        return None
+    try:
+        import json
+
+        ua = (json.loads(raw.decode("utf-8", "replace")) or {}).get("User-Agent", "")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not ua:
+        return None
+    return "HeadlessChrome" in ua
+
+
+def kill_tree(pid):
+    """结束某个进程及其子进程（只用于收拾我们自己刚拉起的实例）。"""
+    if not pid:
+        return
+    try:
+        if _is_windows():
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            os.kill(pid, 9)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def ensure_edge(cfg):
     """确保有一个开着远程调试端口的 Edge 可供附着；失败抛 DakaError(EXIT_CDP_FAILED)。
 
@@ -371,6 +436,15 @@ def ensure_edge(cfg):
     """
     cdp_url = cfg["cdp_url"]
     if cdp_alive(cdp_url):
+        # 附着已有的实例时脚本无法决定它有没有窗口，只能如实说明，避免
+        # 「配了无头却还看到窗口」这种摸不着头脑的情况。
+        if cfg.get("edge_headless", True) and cdp_is_headless(cdp_url) is False:
+            LOG.warning(
+                "当前附着的 Edge 是有界面实例（不是无头）：%s。"
+                "CSU_EDGE_HEADLESS 只作用于脚本自己拉起的实例；"
+                "想彻底无窗口，请先退出该 Edge（或换一个 CSU_CDP_URL 端口）再运行。",
+                cdp_url,
+            )
         return ""
 
     port = cdp_port(cdp_url)
@@ -404,25 +478,22 @@ def ensure_edge(cfg):
         raise DakaError(EXIT_CDP_FAILED, blockers)
 
     os.makedirs(user_data, exist_ok=True)
-    base_args = ["--no-first-run", "--no-default-browser-check"]
-    if port:
-        base_args.append("--remote-debugging-port=%d" % port)
-    else:
-        base_args.append("--remote-debugging-port")
-    base_args.append("--user-data-dir=%s" % os.path.abspath(user_data))
-
     timeout = float(cfg.get("edge_start_timeout_seconds") or 30)
 
-    # 第 1 次：按已知线索决定要不要 --portable（运行中实例 / 旁边的启动器）。
+    # 第 1 轮按已知线索决定要不要 --portable（运行中实例 / 旁边的启动器）。
     # 若启动器静默退出而 CDP 始终不起（便携版漏 --portable 的典型表现），不报错，
     # 而是带上 --portable 再试一次——这样对任何便携包都成立，且对安装版无害
     # （安装版第一次就能起来，根本走不到重试）。
+    # 无头同理：先无头，起不来再退回有界面（只退一次）。
     want_portable = needs_portable_flag(exe, mains)
-    attempts = [want_portable, True] if not want_portable else [True]
+    attempts = launch_attempts(cfg, want_portable)
     last_exit = None
-    for idx, with_portable in enumerate(attempts, 1):
-        args = [exe] + (["--portable"] if with_portable else []) + base_args
-        LOG.info("CDP 端口不可用，自动拉起 Edge（第 %d 次）：%s", idx, " ".join(args))
+    for idx, (with_portable, headless) in enumerate(attempts, 1):
+        args = build_launch_args(exe, user_data, port, with_portable, headless)
+        LOG.info(
+            "CDP 端口不可用，自动拉起 Edge（第 %d/%d 次，%s）：%s",
+            idx, len(attempts), "无头" if headless else "有界面", " ".join(args),
+        )
         proc = None
         try:
             proc = subprocess.Popen(
@@ -443,7 +514,10 @@ def ensure_edge(cfg):
         while time.time() < deadline:
             time.sleep(_POLL_INTERVAL)
             if cdp_alive(cdp_url):
-                LOG.info("Edge 已启动，CDP 就绪（%s，用户目录 %s）", cdp_url, user_data)
+                LOG.info(
+                    "Edge 已启动，CDP 就绪（%s，用户目录 %s，%s）",
+                    cdp_url, user_data, "无头" if headless else "有界面",
+                )
                 return exe
             if proc.poll() is not None and launcher_gone_at is None:
                 launcher_gone_at = time.time()
@@ -453,8 +527,18 @@ def ensure_edge(cfg):
         if cdp_alive(cdp_url):
             return exe
         last_exit = proc.poll()
+        # 进程还活着但端口没起来：它会一直占着 user-data-dir，不清掉的话
+        # 下一轮（尤其是有界面回退）铁定撞 profile 锁。只杀我们自己的 pid。
+        if last_exit is None:
+            LOG.warning("本次拉起的 Edge（pid %s）未产生调试端口，先结束它再重试", proc.pid)
+            kill_tree(proc.pid)
+            time.sleep(_POLL_INTERVAL)
         if idx < len(attempts):
-            LOG.info("本次拉起未产生调试端口，改用 --portable 重试一次")
+            nxt_portable, nxt_headless = attempts[idx]
+            if nxt_headless != headless:
+                LOG.warning("无头模式未能启动 CDP，回退到有界面重试一次")
+            elif nxt_portable != with_portable:
+                LOG.info("本次拉起未产生调试端口，改用 --portable 重试一次")
 
     if last_exit is not None:
         raise DakaError(

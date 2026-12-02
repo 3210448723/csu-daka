@@ -36,6 +36,9 @@ DEFAULT_CONFIG = {
     "edge_user_data": "",
     "edge_dedicated_user_data": "",   # 脚本专用目录；留空 = %LOCALAPPDATA%\csu-daka-edge
     "edge_autostart": True,          # CDP 不可用时自动拉起 Edge
+    # 无头模式：由脚本拉起的 Edge 不带窗口（--headless=new）。
+    # 只对「脚本自己拉起的实例」生效——附着到已开着的 Edge 时无从控制。
+    "edge_headless": True,
     "edge_start_timeout_seconds": 30, # 拉起后等 CDP 就绪的上限
     # ---- 站点 ----
     "h5_base": "https://zhxg.csu.edu.cn/znzhxgpt_h5/",
@@ -94,6 +97,7 @@ ENV_MAP = {
     "CSU_EDGE_USER_DATA": ("edge_user_data", "str"),
     "CSU_EDGE_DEDICATED_USER_DATA": ("edge_dedicated_user_data", "str"),
     "CSU_EDGE_AUTOSTART": ("edge_autostart", "bool"),
+    "CSU_EDGE_HEADLESS": ("edge_headless", "bool"),
     "CSU_EDGE_START_TIMEOUT": ("edge_start_timeout_seconds", "int"),
     "CSU_H5_BASE": ("h5_base", "str"),
     "CSU_API_BASE": ("api_base_qxj", "str"),

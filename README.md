@@ -146,6 +146,7 @@ csu-daka/
 | `CSU_EDGE_USER_DATA` | 空 | 优先尝试复用的用户目录（想沿用日常 Edge 的登录态时填它）。若它正被一个没开调试端口的 Edge 占着，脚本会自动改用下面的专用目录，不会报错 |
 | `CSU_EDGE_DEDICATED_USER_DATA` | `%LOCALAPPDATA%\csu-daka-edge` | 脚本自己拉起 Edge 时用的专用目录，与日常 Edge 隔离 |
 | `CSU_EDGE_AUTOSTART` | `true` | CDP 不可用时是否自动拉起 Edge |
+| `CSU_EDGE_HEADLESS` | `true` | 脚本拉起的 Edge 是否无头（`--headless=new`，不开窗口）。只对脚本自己拉起的实例生效；附着已有实例时无从控制。CAS 弹验证码时临时设 `false` 跑一次 `--login` |
 | `CSU_EDGE_START_TIMEOUT` | `30` | 拉起后等 CDP 就绪的上限（秒） |
 | `CSU_PYTHON` | 空 | 仅供 `run_daka.bat` 使用的解释器路径；留空则用 `.venv` 或 PATH 里的 `python` |
 
@@ -192,6 +193,12 @@ csu-daka/
 **Q：我平时开着的 Edge 用的是默认配置，脚本要我先退掉它、或者给快捷方式加参数吗？**
 都不需要。Chromium 不允许两个实例共用一个用户目录，所以脚本**不会**去抢你正在用的那个目录：连不上调试端口时，它会用一个独立的专用目录（`CSU_EDGE_DEDICATED_USER_DATA`，默认 `%LOCALAPPDATA%\csu-daka-edge`）另起一个带端口的 Edge 实例，你日常的 Edge 照常用。安装版、便携版一视同仁。便携版若需要 `--portable`，脚本会先从正在运行的实例或旁边的启动器判断；判断不出来就先普通启动一次，启动器静默退出、端口没起来，再自动带 `--portable` 重试——这条兜底路径不依赖任何目录布局假设，对安装版无害（安装版第一次就起来了，走不到重试）。
 代价是：那个专用实例是全新的 profile，第一次要在弹出的页面里登录一次（配了 `CSU_USERNAME`/`CSU_PASSWORD` 会自动填）。
+
+**Q：运行时会弹 Edge 窗口吗？**
+默认不会。脚本自己拉起的实例带 `--headless=new`（`CSU_EDGE_HEADLESS=true`，默认值），没有窗口，用完即关，也不会留下空窗口。两点例外：一是 `CSU_EDGE_HEADLESS=false`；二是 9222 上已经有一个**你手动开的** Edge，脚本只会附着它，无从关掉它的窗口——日志里会明确提示「当前附着的 Edge 是有界面实例」。若是无头起不来（个别便携包或策略限制），脚本会自动退回有界面再试一次并写一条 WARNING。
+
+**Q：无头导致 CAS 弹图形验证码时没人能填，怎么办？**
+临时 `CSU_EDGE_HEADLESS=false`，跑一次 `python csu_daka.py --login`，在弹出的窗口里手工过验证码；登录态写进同一个专用目录，之后恢复无头即可复用。日常打卡不会触发验证码（只在登录态失效时才走 CAS）。
 
 **Q：想直接复用我现在开着的 Edge（沿用它的登录态、Cookie、扩展）？**
 可以，这是最省资源的用法。只要它启动时带了 `--remote-debugging-port=9222`，脚本就直接附着、不另起进程。给快捷方式加参数即可：右键快捷方式 → 属性 → 「目标」末尾加上 ` --remote-debugging-port=9222`（与前面用一个空格隔开）。这是**可选**的优化，不是前提——不加参数脚本也能跑，只是会另起一个专用实例。确认办法：浏览器打开 `http://127.0.0.1:9222/json/version` 能看到 JSON，或者 `python csu_daka.py --check` 直接通过。
