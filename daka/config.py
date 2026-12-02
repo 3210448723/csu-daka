@@ -28,6 +28,13 @@ ENV_PATH = os.path.join(BASE_DIR, ".env")
 
 
 DEFAULT_CONFIG = {
+    # ---- 运行模式 ----
+    # False（默认）= 纯接口模式：不启动、不连接任何浏览器，只用 HTTP 完成
+    #   登录与打卡；机器上没装 Edge / Playwright 也能跑。
+    # True = 浏览器模式：经 CDP 驱动 Edge，作为纯接口模式的回退兜底
+    #   （例如账号被要求图形验证码时，用它人工过一次登录）。
+    "use_browser": False,
+    "http_timeout_seconds": 30,      # 纯接口模式的单次请求超时
     # ---- 浏览器 / CDP ----
     "cdp_url": "http://127.0.0.1:9222",
     "edge_path": "",                 # msedge.exe 完整路径；留空则自动探测
@@ -46,15 +53,19 @@ DEFAULT_CONFIG = {
     # ---- 站点 ----
     "h5_base": "https://zhxg.csu.edu.cn/znzhxgpt_h5/",
     "api_base_qxj": "https://zhxg.csu.edu.cn/znzhxgpt/qxj",
+    "api_base_basesys": "https://zhxg.csu.edu.cn/znzhxgpt/basesys",
     "cas_login_url": (
         "https://ca.csu.edu.cn/authserver/login"
         "?service=https://zhxg.csu.edu.cn/fdcwonsun/caslogin_h5.jsp"
     ),
-    # 手机 + 微信 UA（闸门只认 mobile 字样，但带上 MicroMessenger 更贴近真实）
+    # CAS 登录成功后由它跳回的业务地址（拼 ?service= 时用，须与 cas_login_url 里的一致）
+    "cas_service": "https://zhxg.csu.edu.cn/fdcwonsun/caslogin_h5.jsp",
+    # 手机 UA。注意 **不能含 MicroMessenger**：纯接口模式下带微信标识会被 CAS
+    # 302 到 open.weixin.qq.com 的 OAuth 页，拿不到 ticket。闸门本身只嗅
+    # mobile|android|iphone，所以去掉 MicroMessenger 后浏览器模式同样能过。
     "user_agent": (
         "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36 "
-        "MicroMessenger/8.0.40"
+        "(KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36"
     ),
     # ---- 打卡位置（lx != "2" 时不校验范围，但接口仍要这两个字段）----
     "latitude": 28.1690,
@@ -85,6 +96,9 @@ DEFAULT_CONFIG = {
     "notify_on_success": False,
     # ---- 本地状态 ----
     "state_path": os.path.join(BASE_DIR, "daka_state.json"),
+    # 纯接口模式的登录凭据缓存（token/casual）。含敏感信息，已被 .gitignore 忽略。
+    # plan()/act() 是两个独立的 client 生命周期，缓存可避免一天登录两次。
+    "auth_cache_path": os.path.join(BASE_DIR, "daka_auth.json"),
     # ---- 其它 ----
     "dklb_default": "PA",
     "python_exe": "",                # 仅 run_daka.bat 读取（CSU_PYTHON）；Python 侧不使用
@@ -93,6 +107,8 @@ DEFAULT_CONFIG = {
 
 # 环境变量名 -> (配置键, 类型)。类型决定解析方式：str / int / float / bool / list
 ENV_MAP = {
+    "CSU_USE_BROWSER": ("use_browser", "bool"),
+    "CSU_HTTP_TIMEOUT": ("http_timeout_seconds", "int"),
     "CSU_USERNAME": ("username", "str"),
     "CSU_PASSWORD": ("password", "str"),
     "CSU_CDP_URL": ("cdp_url", "str"),
@@ -105,7 +121,9 @@ ENV_MAP = {
     "CSU_EDGE_START_TIMEOUT": ("edge_start_timeout_seconds", "int"),
     "CSU_H5_BASE": ("h5_base", "str"),
     "CSU_API_BASE": ("api_base_qxj", "str"),
+    "CSU_API_BASE_BASESYS": ("api_base_basesys", "str"),
     "CSU_CAS_LOGIN_URL": ("cas_login_url", "str"),
+    "CSU_CAS_SERVICE": ("cas_service", "str"),
     "CSU_USER_AGENT": ("user_agent", "str"),
     "CSU_LATITUDE": ("latitude", "float"),
     "CSU_LONGITUDE": ("longitude", "float"),
@@ -121,6 +139,7 @@ ENV_MAP = {
     "CSU_LOGIN_TIMEOUT_SECONDS": ("login_timeout_seconds", "int"),
     "CSU_CAS_AUTOFILL": ("cas_autofill", "bool"),
     "CSU_STATE_PATH": ("state_path", "str"),
+    "CSU_AUTH_CACHE": ("auth_cache_path", "str"),
     "CSU_PYTHON": ("python_exe", "str"),
     "MAIL_ENABLED": ("mail_enabled", "bool"),
     "MAIL_SMTP_HOST": ("mail_smtp_host", "str"),
@@ -194,10 +213,11 @@ def load_config(env_path=None):
     if any(name in os.environ for name in ("CSU_KEEPALIVE_SECONDS", "CSU_KEEPALIVE_PROBE")):
         LOG.info("等待期间已取消登录保活，可从配置中删除 CSU_KEEPALIVE_SECONDS 和 CSU_KEEPALIVE_PROBE")
 
-    # 相对路径的 state_path 按仓库根补全，避免受当前工作目录影响
-    sp = cfg.get("state_path") or ""
-    if sp and not os.path.isabs(sp):
-        cfg["state_path"] = os.path.join(BASE_DIR, sp)
+    # 相对路径的 state_path / auth_cache_path 按仓库根补全，避免受当前工作目录影响
+    for key in ("state_path", "auth_cache_path"):
+        value = cfg.get(key) or ""
+        if value and not os.path.isabs(value):
+            cfg[key] = os.path.join(BASE_DIR, value)
 
     # 收件人为空时默认发给自己，避免配了发件人却静默不发
     if not cfg.get("mail_to_addr") and cfg.get("mail_from_addr"):

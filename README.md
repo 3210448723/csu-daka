@@ -2,7 +2,7 @@
 
 中南大学学工系统（znzhxgpt）H5 端「学工打卡」自动化脚本。
 
-脚本通过 CDP 连接本机 Edge 浏览器，复用浏览器里的登录态，在每天合法打卡时间窗内随机挑一个时刻自动提交打卡，并在失败时发邮件通知。
+脚本在每天合法打卡时间窗内随机挑一个时刻自动提交打卡，失败时发邮件通知。默认**纯接口模式**：直接复刻前端逻辑（CAS 登录 → 换 token → 查事项 → 提交打卡），全程不启动任何浏览器，单次运行只有 5 个 HTTP 请求。需要人机交互（如图形验证码）时可用 `--browser` 回退到浏览器模式。
 
 > **仅供个人学习与自用**。请自行确认符合学校相关规定，因使用本脚本产生的一切后果由使用者承担。
 
@@ -10,15 +10,14 @@
 
 ## 特性
 
-- **无需逆向加密**：打卡接口的请求体由页面自身的 JS 生成（DES-ECB），脚本只负责触发，站点改加密算法也不受影响。
-- **复用真实浏览器**：通过 CDP 连接 Edge，登录态由浏览器自己维护，打卡请求由页面自身 JS 发出。
-- **自动登录**：配置了学号密码后，登录态失效时会自动填充 CAS 登录页并提交。已实测：填表 → 提交 → 约 2 秒跳回首页并拿到 `token`，全程无需人工干预（该账号当前不要求图形验证码）。若页面要求验证码，脚本会等你手工填完再自动提交；没配凭据或自动登录失败则回落到手工登录。
+- **默认纯接口，零浏览器**：CAS 登录、换 token、查打卡事项、提交打卡全部用 HTTP 完成，不需要 Edge、不需要 Playwright、不占内存。单次运行 5 个请求（1 次 CAS + 1 次换 token + 3 次业务接口），账号不会因为频率被风控。
+- **复刻前端加密**：CAS 密码走页面同款 AES-CBC（`#pwdEncryptSalt` 作 key），业务接口走页面同款 DES-ECB（`casual` 前 8 字节作 key），与前端 JS 逐位一致。
+- **两种运行模式**：默认纯接口；加 `--browser` 回退到浏览器模式（经 CDP 驱动本机 Edge），用于纯接口过不了的场景（如 CAS 弹图形验证码）。
+- **自动登录**：配置了学号密码后，登录态失效时会自动登录。纯接口模式直接 POST CAS 表单；浏览器模式填充登录页并提交。没配凭据或自动登录失败则回落到手工登录。
 - **窗口内随机**：在接口返回的打卡时间窗两端各预留 N 分钟（默认 10 分钟），中间随机取时刻，避免每天固定时间点。
-- **Edge 自动拉起，不用配启动参数**：连不上调试端口时自动启动一个带端口的 Edge 实例，用独立的用户目录，和你平时开着的 Edge 互不干扰；便携版需要的 `--portable` 自动处理（先按已知线索判断，线索不足就先普通启动、不成再带 `--portable` 重试），任何便携包都不需要额外配置。
-- **页面用完即关**：查询事项与执行打卡时检查登录，用完就关工作页。等待期间脚本休眠。
 - **不会重复打卡**：服务端 `sfydk=1` 直接跳过；接口异常时用本地 `daka_state.json` 兜底。
 - **禁止无限重试**：单次打卡最多 `1 + max_retry` 次；常驻模式连续失败 `max_consecutive_failures` 轮即发邮件并熔断退出。
-- **单一配置文件**：所有配置——账号密码、邮箱授权码、Edge 安装路径、用户目录——都只放在 `.env` 里，代码和启动脚本中没有任何本机路径。
+- **单一配置文件**：所有配置——账号密码、邮箱授权码、浏览器路径——都只放在 `.env` 里，代码和启动脚本中没有任何本机路径。
 
 ---
 
@@ -30,7 +29,11 @@
 pip install -r requirements.txt
 ```
 
-本项目连接的是本机 Edge，不需要 `playwright install` 下载浏览器。
+默认的纯接口模式只需要 `cryptography`，不需要 Playwright，也不需要 `playwright install` 下载浏览器。想用浏览器回退模式（`--browser`）时再装：
+
+```bash
+pip install playwright
+```
 
 ### 2. 配置
 
@@ -45,7 +48,7 @@ CSU_USERNAME=你的学号
 CSU_PASSWORD=你的密码
 ```
 
-Edge 路径一般不用填——留空会按 注册表 → 常见安装目录 → PATH 自动查找。**你也不需要给 Edge 加任何启动参数**：脚本连不上调试端口时会自己拉起一个带端口的 Edge 实例（用独立用户目录，和你平时开的 Edge 互不干扰）。只有 Edge 装在非标准位置（如便携版）导致自动找不到时，才需要指定：
+纯接口模式不需要 Edge，下面这段只在用 `--browser` 时才相关。Edge 路径一般不用填——留空会按 注册表 → 常见安装目录 → PATH 自动查找。**你也不需要给 Edge 加任何启动参数**：脚本连不上调试端口时会自己拉起一个带端口的 Edge 实例（用独立用户目录，和你平时开的 Edge 互不干扰）。只有 Edge 装在非标准位置（如便携版）导致自动找不到时，才需要指定：
 
 ```ini
 CSU_EDGE_PATH=D:\software\edge\Edge\APP\msedge.exe
@@ -56,10 +59,28 @@ CSU_EDGE_PATH=D:\software\edge\Edge\APP\msedge.exe
 双击 `run_daka.bat`，或命令行运行 `python csu_daka.py --loop`。
 
 首次运行会：
-1. 检查 Edge 是否以调试端口运行；没有就自动拉起一个带端口的实例（你平时开着的 Edge 不用关）；
-2. 打开一个短命标签页访问学工系统；
-3. 若登录态无效，自动填充账号密码登录；失败则暂停等你手工登录（最多 600 秒）；
-4. 算出今天窗口内的随机打卡时刻，**关掉标签页**纯休眠；到点再开新页面打卡，打完即关。
+1. 算今天窗口内的随机打卡时刻，**休眠等待**（纯接口模式全程无浏览器）；
+2. 到点后直接发 HTTP 请求：CAS 登录拿 ticket → 换 token → 查打卡事项 → 提交打卡；
+3. 若登录态失效，用 `.env` 里的账号密码自动登录；失败则按 `_HTTP_HINT` 提示处理（需要人机交互时改用 `--browser`）；
+4. 打卡结束释放全部连接，等下一个窗口。
+
+---
+
+## 两种运行模式
+
+| 模式 | 开关 | 依赖 | 适用场景 |
+| --- | --- | --- | --- |
+| 纯接口（默认） | `--no-browser` 或什么都不加 | 仅 `cryptography` | 日常打卡。不启动浏览器，5 个 HTTP 请求完成全部流程 |
+| 浏览器回退 | `--browser` | Playwright + 本机 Edge | CAS 要求图形验证码、站点改了接口、需要人工介入时 |
+
+纯接口模式失败时给出的 `_HTTP_HINT` 会直接告诉你下一步该做什么；最常见的是「CAS 要求图形验证码」——用浏览器模式过一次登录，token 会缓存到 `daka_auth.json`（权限 `0600`，已在 `.gitignore` 里），之后纯接口模式直接复用，不用再登录。
+
+```bash
+python csu_daka.py --login --browser   # 过一次人工登录，缓存 token
+python csu_daka.py --check             # 之后纯接口模式直接可用
+```
+
+缓存按用户名隔离：换了 `CSU_USERNAME` 就不会复用旧 token。
 
 ---
 
@@ -77,6 +98,8 @@ CSU_EDGE_PATH=D:\software\edge\Edge\APP\msedge.exe
 | `python csu_daka.py --window "20:30-22:00"` | 设置随机执行范围，受学校时间窗限制 |
 | `python csu_daka.py --validate-schedule "21:10" --school-window "20:00-23:30"` | 离线校验时间点或范围。相同端点按固定时间处理 |
 | `python csu_daka.py --no-mail` | 本次运行不发任何邮件 |
+| `python csu_daka.py --browser` | 回退到浏览器模式（经 CDP 驱动本机 Edge，需要 Playwright） |
+| `python csu_daka.py --no-browser` | 强制纯接口模式（默认行为，可显式指定） |
 | `python csu_daka.py --config other.env` | 使用指定的 .env 文件 |
 
 ---
@@ -87,7 +110,7 @@ CSU_EDGE_PATH=D:\software\edge\Edge\APP\msedge.exe
 | --- | --- |
 | 0 | 成功（已打卡 / 今天已打过 / 正常结束） |
 | 1 | 打卡失败 / 熔断退出 |
-| 2 | CDP 连接失败（Edge 没开调试端口且自动拉起失败） |
+| 2 | CDP 连接失败（仅浏览器模式：Edge 没开调试端口且自动拉起失败） |
 | 3 | 登录超时 / 登录态无效 |
 | 4 | 当前时间或资格未通过打卡检查 |
 | 5 | 网络异常 |
@@ -108,14 +131,17 @@ csu-daka/
 ├── requirements.txt
 ├── logs/                    # 运行日志，按天切分，保留 30 天
 ├── daka_state.json          # 本地打卡状态（防重复打卡兜底）
+├── daka_auth.json           # 纯接口模式的 token 缓存（0600，不进 git）
 └── daka/                    # 实现
     ├── cli.py               # 命令行入口
     ├── config.py            # 默认值 + .env 加载（ENV_MAP）
+    ├── httpclient.py        # 纯接口客户端（默认通道，与 Browser 同形）
+    ├── crypto.py            # AES-CBC（CAS 密码）+ DES-ECB（业务接口）
     ├── edge.py              # Edge 可执行文件探测、CDP 探活、自动拉起
-    ├── auth.py              # 登录态探测 / CAS 自动填充
-    ├── browser.py           # CDP 连接与页面生命周期（短会话）
+    ├── edge_process.py      # 自拉起 Edge 的直接身份（Windows Job / POSIX 进程组）
+    ├── auth.py              # 登录态探测 / 纯接口登录 / CAS 自动填充
+    ├── browser.py           # CDP 连接与页面生命周期（浏览器回退模式）
     ├── api.py               # 打卡相关接口
-    ├── crypto.py            # DES-ECB 加密（与前端一致）
     ├── jsscripts.py         # 注入页面的 JS
     ├── timewin.py           # 时间窗解析与随机取时刻
     ├── runner.py            # 打卡主流程与常驻循环（plan → sleep → act）
@@ -137,7 +163,17 @@ csu-daka/
 | --- | --- |
 | `CSU_USERNAME` / `CSU_PASSWORD` | 统一身份认证账号密码，用于自动登录；留空则回落手工登录 |
 
-### 浏览器（本机相关，必须放 `.env`）
+### 运行模式与接口
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `CSU_USE_BROWSER` | `false` | `false` 走纯接口（不启动浏览器）；`true` 走浏览器回退模式。等价于命令行 `--no-browser` / `--browser` |
+| `CSU_HTTP_TIMEOUT` | `30` | 纯接口模式的单次 HTTP 超时（秒） |
+| `CSU_API_BASE_BASESYS` | `https://zhxg.csu.edu.cn/znzhxgpt/basesys` | 换 token 的接口前缀。**不要**改成 `/gw/basesys`，那条路径返回 405 |
+| `CSU_CAS_SERVICE` | `https://zhxg.csu.edu.cn/fdcwonsun/caslogin_h5.jsp` | CAS 登录成功后回跳的业务地址，决定 `ticket` 发给谁 |
+| `CSU_AUTH_CACHE` | `daka_auth.json` | token 缓存路径，按用户名隔离，权限 `0600` |
+
+### 浏览器（仅 `--browser` 模式需要，本机相关）
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |

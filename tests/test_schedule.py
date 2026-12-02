@@ -53,7 +53,7 @@ class RunnerScheduleTests(unittest.TestCase):
         with ExitStack() as patches:
             self.clock = patches.enter_context(patch.object(runner, "datetime"))
             self.clock.now.return_value = datetime(2026, 1, 1, 20, 30)
-            self.browser = patches.enter_context(patch.object(runner, "Browser"))
+            self.browser = patches.enter_context(patch.object(runner, "make_client"))
             self.login = patches.enter_context(patch.object(runner, "ensure_login"))
             self.fetch = patches.enter_context(patch.object(runner, "fetch_dkbc", return_value=self.item))
             self.range_check = patches.enter_context(patch.object(runner, "check_range", return_value=(True, "")))

@@ -3,9 +3,11 @@
 
 登录策略（三级回落）：
     1. 已有有效登录态（localStorage 里有 token + casual，且接口返回 200）→ 直接返回；
-    2. 配置了账号密码 → 直接打开 CAS 页自动填充并提交；图形验证码需要人工填一次，
-       脚本检测到验证码填好后会自动点【登录】；
-    3. 没配账号密码 / 自动填充失败 → 回落到原有的"人工点统一身份认证登录"流程。
+    2. 配置了账号密码 → 自动登录：
+       - 纯接口模式（默认）：直接走 CAS 的 HTTP 流程，零浏览器；
+       - 浏览器模式（--browser）：打开 CAS 页自动填充并提交，图形验证码需人工填一次；
+    3. 没配账号密码 / 自动登录失败 → 回落到原有的"人工点统一身份认证登录"流程
+       （仅浏览器模式可用；纯接口模式直接给出可操作提示）。
 """
 
 import time
@@ -22,6 +24,16 @@ _HEADLESS_HINT = (
     "当前 Edge 是无头实例（没有窗口），无法手动输入账号密码或验证码。"
     "请先在 .env 里设置 CSU_EDGE_HEADLESS=false，再运行 python csu_daka.py --login 完成一次登录；"
     "登录凭据存在 Edge 用户目录里，之后的自动打卡可以继续用无头模式。"
+)
+
+
+# 纯接口模式登录失败时的提示：没有任何浏览器可以人工兜底，只能换模式或改配置。
+_HTTP_HINT = (
+    "纯接口模式无法完成自动登录。请检查：\n"
+    "1) .env 里的 CSU_USERNAME / CSU_PASSWORD 是否正确；\n"
+    "2) 该账号是否被要求图形验证码——若是，用浏览器模式登录一次把凭据缓存下来：\n"
+    "   python csu_daka.py --login --browser\n"
+    "3) 登录成功后 daka_auth.json 会被写入，之后纯接口模式可直接复用。"
 )
 
 
@@ -195,6 +207,17 @@ def ensure_login(br, interactive=True):
 
     if not interactive:
         raise DakaError(EXIT_LOGIN_TIMEOUT, "登录态无效且当前不允许交互式登录")
+
+    if not getattr(br, "is_browser", True):
+        # 纯接口模式：没有页面可填，直接走 CAS 的 HTTP 流程
+        if br.login():
+            return
+        reason = getattr(br, "last_error", "") or "自动登录失败"
+        LOG.warning("=" * 70)
+        for line in _HTTP_HINT.splitlines():
+            LOG.warning(line)
+        LOG.warning("=" * 70)
+        raise DakaError(EXIT_LOGIN_TIMEOUT, reason + "\n" + _HTTP_HINT)
 
     if cfg.get("cas_autofill") and _cas_autofill(br, cfg):
         return

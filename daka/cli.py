@@ -79,6 +79,11 @@ def main():
     parser.add_argument("--school-window", metavar="范围", help="为离线校验提供学校时间窗")
     parser.add_argument("--dry-run", action="store_true", help="只演练，不实际打卡")
     parser.add_argument("--no-mail", action="store_true", help="不发送邮件通知")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--browser", dest="use_browser", action="store_true", default=None,
+                      help="回退到浏览器模式：经 CDP 驱动本机 Edge（需要 Playwright）")
+    mode.add_argument("--no-browser", dest="use_browser", action="store_false", default=None,
+                      help="强制纯接口模式：不启动任何浏览器（默认）")
     parser.add_argument("--config", default=ENV_PATH, help=".env 文件路径（默认仓库根目录的 .env）")
     args = parser.parse_args()
     if args.school_window is not None and args.validate_schedule is None:
@@ -87,6 +92,8 @@ def main():
     setup_logging()
     try:
         cfg = load_config(args.config)
+        if args.use_browser is not None:
+            cfg["use_browser"] = args.use_browser
         if args.validate_schedule is not None:
             windows = validate_schedule(args.validate_schedule, args.school_window, cfg["reserve_minutes"])
             times = [format_minute(start) if start == end else f"{format_minute(start)}-{format_minute(end)}"

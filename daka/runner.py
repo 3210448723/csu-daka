@@ -15,15 +15,31 @@ from datetime import datetime, timedelta
 
 from .api import check_range, do_punch, fetch_dkbc
 from .auth import ensure_login
-from .browser import Browser
 from .config import load_config
 from .errors import (EXIT_CDP_FAILED, EXIT_GATE_BLOCKED, EXIT_LOGIN_TIMEOUT, EXIT_NETWORK,
                      EXIT_OK, EXIT_PAGE_CLOSED, EXIT_PUNCH_FAILED, EXIT_SCHEDULE_INVALID, DakaError)
+from .httpclient import HttpClient
 from .logger import LOG
 from .notify import send_mail
 from .state import mark_success, punched_today_locally
 from .timewin import (format_minute, parse_schedule, pick_punch_time, seconds_until_next_window,
                       sleep_until, usable_window, validate_schedule, within_window)
+
+
+# 浏览器客户端延迟导入：纯接口模式（默认）不需要 Playwright，
+# 没装 playwright 的机器也能正常打卡；用到回退方案时才真正 import。
+Browser = None
+
+
+def make_client(cfg):
+    """按配置选 I/O 通道：默认纯接口（零浏览器），``use_browser`` 为真时回退到 Edge。"""
+    if cfg.get("use_browser"):
+        global Browser
+        if Browser is None:
+            from .browser import Browser as _Browser
+            Browser = _Browser
+        return Browser(cfg)
+    return HttpClient(cfg)
 
 
 def _wait_seconds(seconds, reason):
@@ -162,7 +178,7 @@ def plan(cfg, args):
     * ``punch``：需要打卡，``target`` 是窗口内随机时刻（``--now`` 时为 None）；
     * ``dry_run``：演练，算出 ``target`` 即止。
     """
-    with Browser(cfg) as br:
+    with make_client(cfg) as br:
         ensure_login(br, interactive=not args.check)
         if args.check:
             LOG.info("--check：登录态校验通过，退出")
@@ -197,7 +213,7 @@ def plan(cfg, args):
 
 def act(cfg, args):
     """开新会话复核学校返回的资格与时间窗。"""
-    with Browser(cfg) as br:
+    with make_client(cfg) as br:
         ensure_login(br, interactive=True)
         item = fetch_dkbc(br)
         if _skip_item(cfg, item, record=True):
