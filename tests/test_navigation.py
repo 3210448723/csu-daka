@@ -5,7 +5,7 @@ from playwright.sync_api import Error, Page, TimeoutError
 
 from daka import auth
 from daka.browser import Browser
-from daka.errors import EXIT_NETWORK, DakaError
+from daka.errors import EXIT_LOGIN_TIMEOUT, EXIT_NETWORK, DakaError
 from daka.jsscripts import CAS_FILL_JS
 
 
@@ -164,3 +164,54 @@ class AuthOriginTests(unittest.TestCase):
         browser.goto.assert_called_once_with(H5, redirect_urls=(CAS,))
         browser.storage.assert_called_once_with()
         browser.post.assert_called_once()
+
+
+class HeadlessLoginGuardTests(unittest.TestCase):
+    """无头实例没有窗口，人工登录无处可点，必须立刻给出可操作提示而不是干等超时。"""
+
+    def setUp(self):
+        self.cfg = {
+            "h5_base": H5,
+            "cas_login_url": CAS,
+            "cas_autofill": False,
+            "login_timeout_seconds": 10,
+            "api_base_qxj": H5.rstrip("/"),
+            "dklb_default": "test",
+            "username": "",
+            "password": "",
+            "cdp_url": "http://127.0.0.1:9222",
+        }
+
+    def test_headless_instance_fails_fast_instead_of_waiting_for_a_human(self):
+        browser = Mock(cfg=self.cfg)
+        browser.on_origin.return_value = False
+
+        with patch.object(auth, "_headless_now", return_value=True), \
+                patch.object(auth, "_STATE", {"valid": None}), \
+                patch.object(auth.time, "sleep") as sleep:
+            with self.assertRaises(DakaError) as raised:
+                auth.ensure_login(browser)
+
+        self.assertEqual(raised.exception.code, EXIT_LOGIN_TIMEOUT)
+        self.assertIn("CSU_EDGE_HEADLESS=false", raised.exception.message)
+        sleep.assert_not_called()
+
+    def test_captcha_on_headless_instance_does_not_wait_for_a_human(self):
+        cfg = dict(self.cfg, username="test-user", password="test-password")
+        browser = Mock(cfg=cfg)
+        browser.on_origin.side_effect = lambda url: url == CAS
+        browser.eval_js.return_value = {"ok": True, "needCaptcha": True}
+
+        with patch.object(auth, "_headless_now", return_value=True), \
+                patch.object(auth.time, "sleep"):
+            self.assertFalse(auth._cas_autofill(browser, cfg))
+
+        browser.eval_js.assert_called_once()
+
+    def test_probe_failure_is_treated_as_headed(self):
+        # 探测不到（None / 抛错 / 没配 cdp_url）时不能把人工登录流程堵死
+        with patch.object(auth, "cdp_is_headless", return_value=None):
+            self.assertFalse(auth._headless_now(self.cfg))
+        with patch.object(auth, "cdp_is_headless", side_effect=RuntimeError("boom")):
+            self.assertFalse(auth._headless_now(self.cfg))
+        self.assertFalse(auth._headless_now({"h5_base": H5}))

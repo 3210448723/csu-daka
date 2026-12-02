@@ -11,9 +11,18 @@
 import time
 
 from .api import norm_code
+from .edge import cdp_is_headless
 from .errors import EXIT_LOGIN_TIMEOUT, DakaError
 from .jsscripts import CAS_CAPTCHA_STATE_JS, CAS_ERROR_JS, CAS_FILL_JS, CAS_SUBMIT_JS
 from .logger import LOG
+
+
+# 无头实例没有窗口，人工登录（输密码、填验证码）根本无处可点。
+_HEADLESS_HINT = (
+    "当前 Edge 是无头实例（没有窗口），无法手动输入账号密码或验证码。"
+    "请先在 .env 里设置 CSU_EDGE_HEADLESS=false，再运行 python csu_daka.py --login 完成一次登录；"
+    "登录凭据存在 Edge 用户目录里，之后的自动打卡可以继续用无头模式。"
+)
 
 
 # 上一次确认的登录状态。登录由有效变为无效时记录一次警告。
@@ -72,6 +81,22 @@ def _wait_for_token(br, timeout):
     return False
 
 
+def _headless_now(cfg):
+    """探测当前附着的实例是不是无头。
+
+    探不到（或配置里没有 cdp_url）时按有界面处理，不要因为一次探测失败就
+    把本来能人工登录的流程堵死。
+    """
+    cdp_url = cfg.get("cdp_url")
+    if not cdp_url:
+        return False
+    try:
+        return cdp_is_headless(cdp_url) is True
+    except Exception as e:      # 探测只是提示用的附加信息，不能影响登录主流程
+        LOG.debug("探测 Edge 是否无头失败：%s", e)
+        return False
+
+
 def _cas_autofill(br, cfg):
     """打开 CAS 页自动填账号密码并提交；成功返回 True。"""
     username = (cfg.get("username") or "").strip()
@@ -109,6 +134,10 @@ def _cas_autofill(br, cfg):
     LOG.info("已填入 CAS 登录信息")
 
     if res.get("needCaptcha"):
+        if _headless_now(cfg):
+            # 无头实例没有窗口，验证码无处可填，别干等
+            LOG.warning("CAS 需要图形验证码，但当前 Edge 是无头实例，无法人工填写")
+            return False
         LOG.warning("=" * 70)
         LOG.warning("CAS 需要图形验证码：请在弹出的 Edge 页面里手动填入验证码。")
         LOG.warning("脚本检测到你填好后会自动点【登录】，无需其他操作。")
@@ -169,6 +198,14 @@ def ensure_login(br, interactive=True):
 
     if cfg.get("cas_autofill") and _cas_autofill(br, cfg):
         return
+
+    if _headless_now(cfg):
+        # 无头实例没有窗口，人工登录无处可点，直接给出可操作提示而不是干等超时
+        LOG.warning("=" * 70)
+        for line in _HEADLESS_HINT.splitlines():
+            LOG.warning(line)
+        LOG.warning("=" * 70)
+        raise DakaError(EXIT_LOGIN_TIMEOUT, _HEADLESS_HINT)
 
     login_url = cfg["h5_base"] + "#/pages/login/entry"
     LOG.warning("=" * 70)

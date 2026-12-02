@@ -10,7 +10,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from .crypto import des_encrypt
-from .edge import cdp_port, ensure_edge, kill_by_port, wait_cdp_down
+from .edge import cdp_port, ensure_edge
 from .errors import EXIT_CDP_FAILED, EXIT_NETWORK, EXIT_PAGE_CLOSED, DakaError
 from .jsscripts import JS_FETCH, UA_OVERRIDE_JS
 from .logger import LOG
@@ -46,8 +46,9 @@ class Browser:
         self.page = None
         # 只关闭"本程序自己新建"的标签页，用户原有的页面一律不动
         self._own_page = False
-        # 本次的浏览器实例是不是本程序拉起的（True 才允许在退出时关掉它）
-        self._launched = False
+        # 本次自己拉起的实例（持有 job object / 进程组这类"直接身份"）；
+        # 附着到用户已有实例时为 None，退出时绝不能关它
+        self._process = None
 
     def _reap_stale_pages(self):
         """清理上次异常退出（强杀 / 断电）遗留的、带本程序标记的页面。"""
@@ -83,63 +84,93 @@ class Browser:
         return reaped
 
     def __enter__(self):
-        # 先确保 Edge 开着调试端口（必要时按 .env 配置自动拉起），再附着
-        # ensure_edge 只在「本次由自己拉起」时返回可执行文件路径；
-        # 返回空表示附着到了已有实例（可能是用户自己开着的），退出时不能关它
-        self._launched = bool(ensure_edge(self.cfg))
-        self.pw = sync_playwright().start()
+        # 先确保 Edge 开着调试端口（必要时按 .env 配置自动拉起），再附着。
+        # ensure_edge 只在「本次由自己拉起」时返回 (EdgeProcess, endpoint)；
+        # 返回 None 表示附着到了已有实例（可能是用户自己开着的），退出时不能关它。
+        launched = ensure_edge(self.cfg)
+        endpoint = self.cfg["cdp_url"]
+        if launched:
+            self._process, endpoint = launched
         try:
-            self.browser = self.pw.chromium.connect_over_cdp(self.cfg["cdp_url"])
+            self.pw = sync_playwright().start()
+            self.browser = self.pw.chromium.connect_over_cdp(endpoint)
         except Exception as e:
-            self.pw.stop()
+            self._abort()
             raise DakaError(
                 EXIT_CDP_FAILED,
                 "连不上 Edge 的 CDP 端口 %s（请确认 Edge 已用 --remote-debugging-port=%s 启动）：%s"
                 % (self.cfg["cdp_url"], cdp_port(self.cfg["cdp_url"]) or 9222, e),
             )
-        ctxs = self.browser.contexts
-        if not ctxs:
-            raise DakaError(EXIT_CDP_FAILED, "CDP 已连接但没有任何浏览器上下文")
-        self.ctx = ctxs[0]
-        # 先收掉上次异常退出遗留的自家页面，避免多日累积
-        self._reap_stale_pages()
-        # 每次运行都新建自己的标签页，退出时销毁；不复用、也不触碰用户已有的页面
-        self.page = self.ctx.new_page()
-        self._own_page = True
-        self.page.add_init_script(UA_OVERRIDE_JS % json.dumps(self.cfg["user_agent"]))
-        # 打标记，供下次启动时识别"本程序遗留页"
-        self.page.add_init_script(
-            "window.name = %s;" % json.dumps(self.PAGE_MARK)
-        )
+        try:
+            ctxs = self.browser.contexts
+            if not ctxs:
+                raise DakaError(EXIT_CDP_FAILED, "CDP 已连接但没有任何浏览器上下文")
+            self.ctx = ctxs[0]
+            # 先收掉上次异常退出遗留的自家页面，避免多日累积
+            self._reap_stale_pages()
+            # 每次运行都新建自己的标签页，退出时销毁；不复用、也不触碰用户已有的页面
+            self.page = self.ctx.new_page()
+            self._own_page = True
+            self.page.add_init_script(UA_OVERRIDE_JS % json.dumps(self.cfg["user_agent"]))
+            # 打标记，供下次启动时识别"本程序遗留页"
+            self.page.add_init_script(
+                "window.name = %s;" % json.dumps(self.PAGE_MARK)
+            )
+        except BaseException:
+            # 启动成功但初始化失败时同样要把本次拉起的实例收干净，否则留下孤儿进程
+            self._abort()
+            raise
         LOG.info("已附着到 Edge（%s），新建工作标签页（用完即关，不常驻）", self.cfg["cdp_url"])
         return self
+
+    def _abort(self):
+        """初始化中途失败：把已经拿到的资源全部收掉，不再向外抛错。"""
+        try:
+            self.__exit__(None, None, None)
+        except Exception:
+            pass
 
     def _close_launched(self):
         """关掉本次自己拉起的实例（用完就丢）；附着到已有实例时什么都不做。
 
         优先走 CDP ``Browser.close``：这是浏览器的正常退出路径，Chromium 会自己
-        把 cookie / localStorage 落盘。只有在它迟迟不退时才按端口杀进程兜底。
+        把 cookie / localStorage 落盘。只有它迟迟不退时才回收进程，而且必须按
+        「本次启动的直接身份」（job object / 进程组）来回收——不能按端口反查 PID，
+        端口会被别的进程接手，那样会误杀无关进程。
         """
-        if not self._launched or not self.cfg.get("edge_close_when_done", True):
+        process = self._process
+        if process is None:
             return
-        cdp_url = self.cfg["cdp_url"]
-        sent = False
+        self._process = None
         try:
-            session = self.browser.new_browser_cdp_session()
-            session.send("Browser.close")
-            sent = True
-        except Exception as e:
-            LOG.debug("CDP 关闭浏览器失败，改为按进程回收：%s", e)
-        if wait_cdp_down(cdp_url, timeout=8.0):
-            LOG.info("本次拉起的 Edge 已关闭（不常驻%s）",
-                     "，无头" if self.cfg.get("edge_headless", True) else "")
-            return
-        LOG.warning("Edge 未在 8 秒内自行退出（CDP 关闭已发送=%s），按端口回收进程", sent)
-        kill_by_port(cdp_url)
+            if not self.cfg.get("edge_close_when_done", True):
+                return
+            sent = False
+            try:
+                session = self.browser.new_browser_cdp_session()
+                session.send("Browser.close")
+                sent = True
+            except Exception as e:
+                LOG.debug("CDP 关闭浏览器失败，改为按进程回收：%s", e)
+            if process.wait(8.0):
+                LOG.info("本次拉起的 Edge 已关闭（不常驻%s）",
+                         "，无头" if self.cfg.get("edge_headless", True) else "")
+                return
+            LOG.warning("Edge 未在 8 秒内自行退出（CDP 关闭已发送=%s），按本次启动的进程身份回收", sent)
+            if process.stop():
+                LOG.info("本次拉起的 Edge 已强制回收")
+            else:
+                LOG.warning("强制回收后 Edge 仍未退出，请手工检查是否有残留进程")
+        finally:
+            try:
+                process.release()
+            except Exception:
+                pass
 
     def __exit__(self, exc_type, exc, tb):
         # 只关自己建的那个页面；用户自己开的标签页不受影响
         if self._own_page:
+            self._own_page = False
             try:
                 if self.page and not self.page.is_closed():
                     self.page.close()
@@ -147,7 +178,10 @@ class Browser:
             except Exception:
                 pass
         # 自己拉起的实例用完就丢（附着的用户实例不碰）
-        self._close_launched()
+        try:
+            self._close_launched()
+        except Exception as e:
+            LOG.warning("回收本次拉起的 Edge 失败：%s", e)
         try:
             if self.browser:
                 self.browser.close()      # 断开连接（CDP 附着时不会杀浏览器）
@@ -158,6 +192,10 @@ class Browser:
                 self.pw.stop()
         except Exception:
             pass
+        self.page = None
+        self.ctx = None
+        self.browser = None
+        self.pw = None
         return False
 
     # ---- 基础动作 ----

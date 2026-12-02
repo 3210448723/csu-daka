@@ -8,7 +8,7 @@
 * **不硬编码任何本机路径**：优先用配置里的 ``edge_path`` / ``edge_user_data``
   （来自 .env 的 ``CSU_EDGE_PATH`` / ``CSU_EDGE_USER_DATA``），留空时再按
   注册表 → 常见安装目录 → PATH 的顺序自动探测；
-* **只拉起、不杀进程**：本模块永远不会结束任何已存在的 msedge.exe；
+* **只回收本次启动的进程**：关闭失败时按启动时记录的进程归属回收；
 * **不和用户日常的 Edge 抢 profile**：Chromium 不允许两个实例共用一个用户目录，
   再启动一个带调试端口的 Edge 只会把命令行转交给已有实例然后自己退出，端口永远不会
   出现。所以策略是**分而治之**：
@@ -34,16 +34,19 @@
 不把它写死。
 """
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
-from urllib.parse import urlparse
+from ipaddress import ip_address
+from urllib.parse import urlparse, urlunparse
 from urllib.request import urlopen
 from urllib.error import URLError
 
+from .edge_process import EdgeProcess
 from .errors import EXIT_CDP_FAILED, DakaError
 from .logger import LOG
 
@@ -391,90 +394,99 @@ def launch_attempts(cfg, want_portable):
     return [(p, h) for h in headless_seq for p in portable_seq]
 
 
+def _cdp_version(cdp_url, timeout=3.0):
+    try:
+        with urlopen(cdp_url.rstrip("/") + "/json/version", timeout=timeout) as response:
+            data = json.load(response)
+    except (URLError, OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def cdp_is_headless(cdp_url, timeout=3.0):
     """探测已附着的实例是不是无头：True/False，探测不了返回 None。"""
-    try:
-        raw = urlopen(cdp_url.rstrip("/") + "/json/version", timeout=timeout).read()
-    except (URLError, OSError, ValueError):
-        return None
-    try:
-        import json
-
-        ua = (json.loads(raw.decode("utf-8", "replace")) or {}).get("User-Agent", "")
-    except (ValueError, UnicodeDecodeError):
-        return None
-    if not ua:
-        return None
-    return "HeadlessChrome" in ua
-
-
-def kill_tree(pid):
-    """结束某个进程及其子进程（只用于收拾我们自己刚拉起的实例）。"""
-    if not pid:
-        return
-    try:
-        if _is_windows():
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        else:
-            os.kill(pid, 9)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
-def wait_cdp_down(cdp_url, timeout=8.0):
-    """等 CDP 端口自己消失（浏览器优雅退出）。返回是否已关闭。"""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not cdp_alive(cdp_url):
-            return True
-        time.sleep(0.2)
-    return not cdp_alive(cdp_url)
+    ua = _cdp_version(cdp_url, timeout).get("User-Agent")
+    return "HeadlessChrome" in ua if isinstance(ua, str) and ua else None
 
 
 def cdp_owner_pid(cdp_url):
-    """返回监听该 CDP 端口的进程 pid；拿不到返回 None。"""
+    """查本地调试端点的监听 PID，只用于确认连接归属。"""
     port = cdp_port(cdp_url)
     if not port or not _is_windows():
         return None
+    host = urlparse(cdp_url).hostname or ""
+    try:
+        addresses = {ip_address(host)} if host != "localhost" else {ip_address("127.0.0.1"), ip_address("::1")}
+    except ValueError:
+        return None
+    if not all(address.is_loopback for address in addresses):
+        return None
     try:
         out = subprocess.run(
-            ["netstat", "-ano"],
-            capture_output=True, text=True, timeout=10,
+            ["netstat", "-ano"], capture_output=True, timeout=10, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    for line in (out.stdout or "").splitlines():
+    owners = set()
+    # 表头使用 Windows 本地代码页，监听行所需字段都是 ASCII。
+    for line in out.stdout.splitlines():
         parts = line.split()
-        if len(parts) < 5 or "LISTENING" not in line.upper():
+        if len(parts) != 5 or parts[0] != b"TCP" or parts[3] != b"LISTENING":
             continue
-        if not parts[1].endswith(":%d" % port):
+        address, _, local_port = parts[1].rpartition(b":")
+        if local_port != str(port).encode("ascii"):
             continue
         try:
-            return int(parts[-1])
+            local_address = ip_address(address.strip(b"[]").decode("ascii"))
+            if local_address in addresses or (local_address.is_unspecified and any(
+                target.version == local_address.version for target in addresses
+            )):
+                owners.add(int(parts[4]))
         except ValueError:
             continue
-    return None
+    return owners.pop() if len(owners) == 1 else None
 
 
-def kill_by_port(cdp_url):
-    """按端口找到进程并结束整棵进程树；用于优雅关闭失败时的兜底。"""
+def _owned_websocket(cdp_url, process):
+    """固定到本次实例的 WebSocket 路径，避免复用端口时误连。"""
     pid = cdp_owner_pid(cdp_url)
-    if not pid:
-        return False
-    LOG.info("按端口回收 Edge 进程（pid %s）", pid)
-    kill_tree(pid)
-    return True
+    if not process.owns_pid(pid):
+        return None
+    version = _cdp_version(cdp_url)
+    try:
+        path = urlparse(version.get("webSocketDebuggerUrl") or "").path
+    except (TypeError, ValueError):
+        return None
+    if not re.fullmatch(r"/devtools/browser/[0-9A-Fa-f-]+", path) or cdp_owner_pid(cdp_url) != pid:
+        return None
+    address = urlparse(cdp_url)
+    scheme = "wss" if address.scheme == "https" else "ws"
+    return urlunparse((scheme, address.netloc, path, "", "", ""))
+
+
+def _wait_for_edge(process, cdp_url, timeout):
+    deadline = time.monotonic() + timeout
+    launcher_gone_at = None
+    while True:
+        if cdp_alive(cdp_url):
+            endpoint = _owned_websocket(cdp_url, process) if _is_windows() else cdp_url
+            if endpoint:
+                return None, endpoint
+        now = time.monotonic()
+        exit_code = process.poll()
+        if exit_code is not None and launcher_gone_at is None:
+            launcher_gone_at = now
+            LOG.info("Edge 启动器进程已退出（exit %s），继续等 CDP 就绪…", exit_code)
+        if now >= deadline or (launcher_gone_at is not None and now - launcher_gone_at >= _LAUNCHER_EXIT_GRACE):
+            return exit_code, None
+        time.sleep(min(_POLL_INTERVAL, deadline - now))
 
 
 def ensure_edge(cfg):
     """确保有一个开着远程调试端口的 Edge 可供附着；失败抛 DakaError(EXIT_CDP_FAILED)。
 
-    返回值：成功拉起时返回 Edge 可执行文件路径；CDP 本来就活着时返回 ""。
+    返回 (本次启动的 EdgeProcess, CDP 连接地址)，复用已有实例时返回 None。
 
     用户**不需要**手工配置 ``--remote-debugging-port``：
       * CDP 已活 → 直接附着；
@@ -482,16 +494,7 @@ def ensure_edge(cfg):
     """
     cdp_url = cfg["cdp_url"]
     if cdp_alive(cdp_url):
-        # 附着已有的实例时脚本无法决定它有没有窗口，只能如实说明，避免
-        # 「配了无头却还看到窗口」这种摸不着头脑的情况。
-        if cfg.get("edge_headless", True) and cdp_is_headless(cdp_url) is False:
-            LOG.warning(
-                "当前附着的 Edge 是有界面实例（不是无头）：%s。"
-                "CSU_EDGE_HEADLESS 只作用于脚本自己拉起的实例；"
-                "想彻底无窗口，请先退出该 Edge（或换一个 CSU_CDP_URL 端口）再运行。",
-                cdp_url,
-            )
-        return ""
+        return None
 
     port = cdp_port(cdp_url)
     exe = find_edge(cfg)
@@ -540,45 +543,28 @@ def ensure_edge(cfg):
             "CDP 端口不可用，自动拉起 Edge（第 %d/%d 次，%s）：%s",
             idx, len(attempts), "无头" if headless else "有界面", " ".join(args),
         )
-        proc = None
         try:
-            proc = subprocess.Popen(
-                args,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0),
-            )
-        except OSError as e:
-            raise DakaError(EXIT_CDP_FAILED, "拉起 Edge 失败：%s" % e)
+            process = EdgeProcess(args, headless)
+        except OSError as exc:
+            raise DakaError(EXIT_CDP_FAILED, "拉起 Edge 失败：%s" % exc) from exc
 
-        # 启动器进程可能正常地「派生真实进程后自己退出」，所以它退出本身不算失败；
-        # 但若退出后再等一段时间端口仍未出现，那就是这次没起来。
-        deadline = time.time() + timeout
-        launcher_gone_at = None
-        while time.time() < deadline:
-            time.sleep(_POLL_INTERVAL)
-            if cdp_alive(cdp_url):
-                LOG.info(
-                    "Edge 已启动，CDP 就绪（%s，用户目录 %s，%s）",
-                    cdp_url, user_data, "无头" if headless else "有界面",
-                )
-                return exe
-            if proc.poll() is not None and launcher_gone_at is None:
-                launcher_gone_at = time.time()
-                LOG.info("Edge 启动器进程已退出（exit %s），继续等 CDP 就绪…", proc.returncode)
-            if launcher_gone_at is not None and time.time() - launcher_gone_at >= _LAUNCHER_EXIT_GRACE:
-                break
-        if cdp_alive(cdp_url):
-            return exe
-        last_exit = proc.poll()
-        # 进程还活着但端口没起来：它会一直占着 user-data-dir，不清掉的话
-        # 下一轮（尤其是有界面回退）铁定撞 profile 锁。只杀我们自己的 pid。
-        if last_exit is None:
-            LOG.warning("本次拉起的 Edge（pid %s）未产生调试端口，先结束它再重试", proc.pid)
-            kill_tree(proc.pid)
-            time.sleep(_POLL_INTERVAL)
+        endpoint = None
+        try:
+            last_exit, endpoint = _wait_for_edge(process, cdp_url, timeout)
+        finally:
+            if endpoint is None:
+                try:
+                    stopped = process.stop()
+                except OSError as exc:
+                    raise DakaError(EXIT_CDP_FAILED, "回收本次启动的 Edge 失败：%s" % exc) from exc
+                finally:
+                    process.release()
+                if not stopped:
+                    raise DakaError(EXIT_CDP_FAILED, "本次启动的 Edge 未能退出，停止后续启动尝试")
+        if endpoint:
+            LOG.info("Edge 已启动，CDP 就绪（%s，用户目录 %s，%s）",
+                     cdp_url, user_data, "无头" if headless else "有界面")
+            return process, endpoint
         if idx < len(attempts):
             nxt_portable, nxt_headless = attempts[idx]
             if nxt_headless != headless:

@@ -85,6 +85,13 @@ class CdpHeadlessProbeTests(unittest.TestCase):
             def read(self):
                 return self.payload
 
+            # _cdp_version 用 with 管理响应，保证连接一定被关掉
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
         ua = "Mozilla/5.0 HeadlessChrome/155.0.0.0 Safari/537.36"
         payload = json.dumps({"User-Agent": ua}).encode()
         with patch.object(edge, "urlopen", return_value=FakeResponse(payload)):
