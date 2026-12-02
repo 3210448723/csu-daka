@@ -16,8 +16,7 @@ from .jsscripts import CAS_CAPTCHA_STATE_JS, CAS_ERROR_JS, CAS_FILL_JS, CAS_SUBM
 from .logger import LOG
 
 
-# 上一次探测到的登录态，用来把"有效 -> 无效"的翻转只告警一次，
-# 避免常驻保活时每分钟刷一条 warning。
+# 上一次确认的登录状态。登录由有效变为无效时记录一次警告。
 _STATE = {"valid": None}
 
 

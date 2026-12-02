@@ -55,10 +55,8 @@ DEFAULT_CONFIG = {
     "longitude": 112.9300,
     "dkdz": "中南大学",
     # ---- 时间窗 ----
-    "window_override": "",           # 非空则忽略接口返回的 dksjfw，如 "20:00-23:30"
-    "reserve_minutes": 10,           # 距窗口两端至少预留的分钟数
-    "keepalive_interval_seconds": 900,   # 长等待期间登录态探活间隔
-    "keepalive_probe_enabled": True,     # 探活失败是否自动重新登录
+    "window_override": "20:00-21:00",  # 默认随机范围，仍需满足学校的打卡时间窗
+    "reserve_minutes": 10,          # 距窗口两端至少预留的分钟数
     "log_keep_days": 30,             # 保留最近多少天的日志文件，0 表示不清理
     # ---- 重试与熔断 ----
     "max_retry": 3,                  # 单次打卡失败后最多重试次数（总尝试 = 1 + max_retry）
@@ -107,8 +105,6 @@ ENV_MAP = {
     "CSU_DKLB": ("dklb_default", "str"),
     "CSU_WINDOW": ("window_override", "str"),
     "CSU_RESERVE_MINUTES": ("reserve_minutes", "int"),
-    "CSU_KEEPALIVE_SECONDS": ("keepalive_interval_seconds", "int"),
-    "CSU_KEEPALIVE_PROBE": ("keepalive_probe_enabled", "bool"),
     "CSU_LOG_KEEP_DAYS": ("log_keep_days", "int"),
     "CSU_MAX_RETRY": ("max_retry", "int"),
     "CSU_RETRY_DELAY_SECONDS": ("retry_delay_seconds", "int"),
@@ -187,6 +183,8 @@ def load_config(env_path=None):
         load_dotenv(path, override=False)     # 真实环境变量优先于 .env
     cfg = dict(DEFAULT_CONFIG)
     apply_env(cfg)
+    if any(name in os.environ for name in ("CSU_KEEPALIVE_SECONDS", "CSU_KEEPALIVE_PROBE")):
+        LOG.info("等待期间已取消登录保活，可从配置中删除 CSU_KEEPALIVE_SECONDS 和 CSU_KEEPALIVE_PROBE")
 
     # 相对路径的 state_path 按仓库根补全，避免受当前工作目录影响
     sp = cfg.get("state_path") or ""

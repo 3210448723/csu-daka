@@ -23,6 +23,9 @@ EXIT_NETWORK = 5
 EXIT_PAGE_CLOSED = 6
 
 
+EXIT_SCHEDULE_INVALID = 7
+
+
 AUTH_INVALID_CODES = {203, 2031, 500}   # 203/2031 是"重登"，500 是未认证时的业务异常
 
 # 服务端认为今天已经打过了：这不是失败，重试只会反复拿到同样的答复。
