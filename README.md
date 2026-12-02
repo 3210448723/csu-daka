@@ -147,6 +147,7 @@ csu-daka/
 | `CSU_EDGE_DEDICATED_USER_DATA` | `%LOCALAPPDATA%\csu-daka-edge` | 脚本自己拉起 Edge 时用的专用目录，与日常 Edge 隔离 |
 | `CSU_EDGE_AUTOSTART` | `true` | CDP 不可用时是否自动拉起 Edge |
 | `CSU_EDGE_HEADLESS` | `true` | 脚本拉起的 Edge 是否无头（`--headless=new`，不开窗口）。只对脚本自己拉起的实例生效；附着已有实例时无从控制。CAS 弹验证码时临时设 `false` 跑一次 `--login` |
+| `CSU_EDGE_CLOSE_WHEN_DONE` | `true` | 用完就丢：脚本自己拉起的实例在本次操作结束时关闭（优雅 `Browser.close`，8 秒不退出才按进程回收）。附着到你已有的 Edge 时不会关它 |
 | `CSU_EDGE_START_TIMEOUT` | `30` | 拉起后等 CDP 就绪的上限（秒） |
 | `CSU_PYTHON` | 空 | 仅供 `run_daka.bat` 使用的解释器路径；留空则用 `.venv` 或 PATH 里的 `python` |
 
@@ -194,8 +195,10 @@ csu-daka/
 都不需要。Chromium 不允许两个实例共用一个用户目录，所以脚本**不会**去抢你正在用的那个目录：连不上调试端口时，它会用一个独立的专用目录（`CSU_EDGE_DEDICATED_USER_DATA`，默认 `%LOCALAPPDATA%\csu-daka-edge`）另起一个带端口的 Edge 实例，你日常的 Edge 照常用。安装版、便携版一视同仁。便携版若需要 `--portable`，脚本会先从正在运行的实例或旁边的启动器判断；判断不出来就先普通启动一次，启动器静默退出、端口没起来，再自动带 `--portable` 重试——这条兜底路径不依赖任何目录布局假设，对安装版无害（安装版第一次就起来了，走不到重试）。
 代价是：那个专用实例是全新的 profile，第一次要在弹出的页面里登录一次（配了 `CSU_USERNAME`/`CSU_PASSWORD` 会自动填）。
 
-**Q：运行时会弹 Edge 窗口吗？**
-默认不会。脚本自己拉起的实例带 `--headless=new`（`CSU_EDGE_HEADLESS=true`，默认值），没有窗口，用完即关，也不会留下空窗口。两点例外：一是 `CSU_EDGE_HEADLESS=false`；二是 9222 上已经有一个**你手动开的** Edge，脚本只会附着它，无从关掉它的窗口——日志里会明确提示「当前附着的 Edge 是有界面实例」。若是无头起不来（个别便携包或策略限制），脚本会自动退回有界面再试一次并写一条 WARNING。
+**Q：运行时会弹 Edge 窗口吗？会一直占着内存吗？**
+都不会。脚本自己拉起的实例带 `--headless=new`（`CSU_EDGE_HEADLESS=true`，默认值），没有窗口；而且**用完就丢**——每次操作结束就把这个实例关掉（`CSU_EDGE_CLOSE_WHEN_DONE=true`），下次需要时再拉一个，冷启动约 2 秒。所以等待期间（可能几小时）后台不会有任何 msedge 进程占内存。
+
+两个例外：一是 9222 上已经有一个**你手动开的** Edge，脚本只会附着它——它的窗口不归脚本管，也不会被关掉，日志里会明确提示「当前附着的 Edge 是有界面实例」；二是无头起不来（个别便携包或策略限制），脚本会自动退回有界面再试一次并写一条 WARNING。
 
 **Q：无头导致 CAS 弹图形验证码时没人能填，怎么办？**
 临时 `CSU_EDGE_HEADLESS=false`，跑一次 `python csu_daka.py --login`，在弹出的窗口里手工过验证码；登录态写进同一个专用目录，之后恢复无头即可复用。日常打卡不会触发验证码（只在登录态失效时才走 CAS）。

@@ -425,6 +425,52 @@ def kill_tree(pid):
         pass
 
 
+def wait_cdp_down(cdp_url, timeout=8.0):
+    """等 CDP 端口自己消失（浏览器优雅退出）。返回是否已关闭。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not cdp_alive(cdp_url):
+            return True
+        time.sleep(0.2)
+    return not cdp_alive(cdp_url)
+
+
+def cdp_owner_pid(cdp_url):
+    """返回监听该 CDP 端口的进程 pid；拿不到返回 None。"""
+    port = cdp_port(cdp_url)
+    if not port or not _is_windows():
+        return None
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in (out.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 5 or "LISTENING" not in line.upper():
+            continue
+        if not parts[1].endswith(":%d" % port):
+            continue
+        try:
+            return int(parts[-1])
+        except ValueError:
+            continue
+    return None
+
+
+def kill_by_port(cdp_url):
+    """按端口找到进程并结束整棵进程树；用于优雅关闭失败时的兜底。"""
+    pid = cdp_owner_pid(cdp_url)
+    if not pid:
+        return False
+    LOG.info("按端口回收 Edge 进程（pid %s）", pid)
+    kill_tree(pid)
+    return True
+
+
 def ensure_edge(cfg):
     """确保有一个开着远程调试端口的 Edge 可供附着；失败抛 DakaError(EXIT_CDP_FAILED)。
 
